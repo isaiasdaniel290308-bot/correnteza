@@ -152,7 +152,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if ((e.target as HTMLElement).closest("input, textarea, select") || confirmRemove || store.addOpen) return;
+    if ((e.target as HTMLElement).closest("input, textarea, select") || confirmRemove || store.addOpen || store.player) return;
     if (e.key === "Delete") askRemove(store.targets());
     else if (e.key === "a" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();

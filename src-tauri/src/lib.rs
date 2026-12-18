@@ -1,3 +1,6 @@
+pub mod media;
+pub mod mkv;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,9 +19,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Cliente HTTP que conversa com a WebUI do qBittorrent.
 /// Fica no Rust para guardar o cookie de sessão (SID) e mandar
 /// Referer/Origin corretos, senão a proteção CSRF do qBittorrent recusa.
-struct Qbt {
-    base: Mutex<String>,
-    client: Mutex<reqwest::Client>,
+pub(crate) struct Qbt {
+    pub(crate) base: Mutex<String>,
+    pub(crate) client: Mutex<reqwest::Client>,
 }
 
 struct AppFlags {
@@ -152,7 +155,12 @@ fn resolve_file(dirs: Vec<String>, rel: String) -> Option<String> {
 }
 
 #[tauri::command]
-fn open_player(player: String, file: String, title: String) -> Result<(), String> {
+fn open_player(
+    player: String,
+    file: String,
+    title: String,
+    start: Option<u64>,
+) -> Result<(), String> {
     let player = if player.trim().is_empty() {
         which("mpv").unwrap_or_default()
     } else {
@@ -171,6 +179,9 @@ fn open_player(player: String, file: String, title: String) -> Result<(), String
         cmd.arg("--force-seekable=yes")
             .arg("--cache=yes")
             .arg(format!("--force-media-title={}", title));
+        if let Some(s) = start.filter(|s| *s > 0) {
+            cmd.arg(format!("--start={}", s));
+        }
     }
     cmd.arg(&file).spawn().map_err(|e| e.to_string())?;
     Ok(())
@@ -187,7 +198,10 @@ fn open_default(file: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        Command::new("xdg-open").arg(file).spawn().map_err(|e| e.to_string())?;
+        Command::new("xdg-open")
+            .arg(file)
+            .spawn()
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -207,7 +221,10 @@ fn open_url(url: String) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        Command::new("xdg-open").arg(&url).spawn().map_err(|e| e.to_string())?;
+        Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -225,15 +242,26 @@ fn reveal_path(path: String) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let p = Path::new(&path);
-        let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
-        Command::new("xdg-open").arg(dir).spawn().map_err(|e| e.to_string())?;
+        let dir = if p.is_dir() {
+            p
+        } else {
+            p.parent().unwrap_or(p)
+        };
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 fn which(bin: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
-    let exts: Vec<&str> = if cfg!(windows) { vec![".exe", ""] } else { vec![""] };
+    let exts: Vec<&str> = if cfg!(windows) {
+        vec![".exe", ""]
+    } else {
+        vec![""]
+    };
     for dir in std::env::split_paths(&path) {
         for ext in &exts {
             let c = dir.join(format!("{}{}", bin, ext));
@@ -286,7 +314,10 @@ fn find_defaults() -> Defaults {
     } else {
         qbt = which("qbittorrent").or_else(|| which("qbittorrent-nox"));
     }
-    Defaults { qbittorrent: qbt, player }
+    Defaults {
+        qbittorrent: qbt,
+        player,
+    }
 }
 
 #[tauri::command]
@@ -344,10 +375,18 @@ pub fn run() {
             pending_args: Mutex::new(torrent_args(&initial)),
         })
         .setup(|app| {
+            let media = media::start(0, media::qbt_fetcher(app.handle()));
+            app.manage(media);
             let show = MenuItem::with_id(app, "show", "Abrir Correnteza", true, None::<&str>)?;
             let pause = MenuItem::with_id(app, "pause_all", "Pausar tudo", true, None::<&str>)?;
             let resume = MenuItem::with_id(app, "resume_all", "Retomar tudo", true, None::<&str>)?;
-            let alt = MenuItem::with_id(app, "alt_speed", "Alternar limite de velocidade", true, None::<&str>)?;
+            let alt = MenuItem::with_id(
+                app,
+                "alt_speed",
+                "Alternar limite de velocidade",
+                true,
+                None::<&str>,
+            )?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &pause, &resume, &alt, &sep, &quit])?;
@@ -398,7 +437,10 @@ pub fn run() {
             find_defaults,
             set_close_to_tray,
             take_pending_args,
-            set_tray_tooltip
+            set_tray_tooltip,
+            media::media_open,
+            media::media_close,
+            media::media_probe
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o Correnteza");

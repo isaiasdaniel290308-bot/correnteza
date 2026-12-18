@@ -11,6 +11,7 @@
   import AddDialog from "./components/AddDialog.svelte";
   import Toasts from "./components/Toasts.svelte";
   import ConnectScreen from "./components/ConnectScreen.svelte";
+  import Player from "./components/Player.svelte";
 
   let dragging = $state(false);
 
@@ -21,7 +22,13 @@
   }
 
   onMount(() => {
-    store.start();
+    if (!isTauri) {
+      // gancho de teste no navegador: abre o player com uma sessão pronta
+      (window as unknown as Record<string, unknown>).__testPlayer = (sess: typeof store.player) => {
+        store.player = sess;
+      };
+    }
+    if (!new URLSearchParams(location.search).has("semqbt")) store.start();
     const unsub: (() => void)[] = [];
 
     if (isTauri) {
@@ -76,7 +83,7 @@
   });
 </script>
 
-{#if store.conn === "ok"}
+{#if store.conn === "ok" || store.player}
   <div class="shell">
     <Sidebar />
     <main>
@@ -94,6 +101,12 @@
   </div>
 {:else}
   <ConnectScreen />
+{/if}
+
+{#if store.player}
+  {#key store.player.token}
+    <Player session={store.player} />
+  {/key}
 {/if}
 
 {#if store.addOpen}

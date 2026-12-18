@@ -132,9 +132,17 @@
 
     <section>
       <h2>Assistir enquanto baixa</h2>
+      <div class="seg">
+        <span>Onde assistir</span>
+        <div class="segbtns">
+          <button class:on={store.settings.playerMode === "interno"} onclick={() => { store.settings.playerMode = "interno"; save(); }}>Player do Correnteza</button>
+          <button class:on={store.settings.playerMode === "mpv"} onclick={() => { store.settings.playerMode = "mpv"; save(); }}>MPV</button>
+        </div>
+      </div>
+      <p class="help">O player do Correnteza tem ambient light e lê as legendas e fontes de dentro do .mkv. Se um arquivo usar um formato que ele não toca (como áudio AC3/DTS), ele oferece abrir no MPV, que fica como reserva.</p>
       {#if isTauri}
         <label class="col">
-          <span>Player de vídeo</span>
+          <span>MPV (reserva)</span>
           <div class="inline">
             <input class="field" bind:value={store.settings.player} onchange={save} placeholder="mpv.exe (vazio = player padrão do Windows)" />
             <button class="btn" onclick={() => pickExe("player")}>Procurar</button>

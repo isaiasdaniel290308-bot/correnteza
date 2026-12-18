@@ -344,7 +344,8 @@ export const sys = {
   launchQbt: (path: string) => invoke("launch_qbittorrent", { path }),
   resolveFile: (dirs: string[], rel: string) =>
     isTauri ? invoke<string | null>("resolve_file", { dirs, rel }) : Promise.resolve(null),
-  openPlayer: (player: string, file: string, title: string) => invoke("open_player", { player, file, title }),
+  openPlayer: (player: string, file: string, title: string, start = 0) =>
+    invoke("open_player", { player, file, title, start: Math.floor(start) }),
   reveal: (path: string) => (isTauri ? invoke("reveal_path", { path }) : Promise.resolve()),
   setCloseToTray: (value: boolean) => (isTauri ? invoke("set_close_to_tray", { value }) : Promise.resolve()),
   takePendingArgs: () => (isTauri ? invoke<string[]>("take_pending_args") : Promise.resolve([] as string[])),

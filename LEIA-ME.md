@@ -20,7 +20,8 @@ Em **Comportamento**, ligue *mostrar ícone na área de notificação*, *minimiz
 
 - **Lista organizada**: status agrupados em poucos estados legíveis, categorias com cor, tags, filtro por nome, ordenação clicando nos títulos das colunas, seleção com Ctrl/Shift e menu de botão direito.
 - **Organização automática**: torrents novos vão para Anime, Séries, Filmes, Jogos, Música, Leitura ou Programas pelo nome e pelos arquivos. Os que você já tinha não são mexidos (tem um botão em Ajustes para organizar os sem categoria). Se a categoria tiver pasta definida, o arquivo vai para lá.
-- **Assistir enquanto baixa**: liga o download em ordem, prioriza o arquivo, espera o começo carregar e abre no MPV (ou no player padrão).
+- **Player com ambient light**: assiste dentro do próprio Correnteza, com o brilho das cores do vídeo em volta da tela. Lê as legendas e as fontes de dentro do .mkv (ASS dos fansubs, com estilos), legenda .srt ao lado do arquivo, continua de onde parou, pula para o próximo episódio e mostra na barra o que já baixou. Funciona enquanto baixa: se você pular para uma parte que ainda não chegou, ele espera.
+- **MPV de reserva**: arquivos com formato que o player interno não toca (áudio AC3/DTS, alguns HEVC) abrem no MPV no mesmo ponto. Dá para escolher sempre o MPV em Ajustes.
 - **Busca**: usa os sites de busca do qBittorrent (precisa do Python instalado).
 - **Estatísticas**: gráfico de velocidade dos últimos 10 minutos, totais, ratio, espaço por categoria.
 - **Bandeja**: fechar a janela deixa o app na bandeja, com pausar/retomar tudo e limite alternativo.
@@ -36,6 +37,8 @@ Em **Comportamento**, ligue *mostrar ícone na área de notificação*, *minimiz
 | Ctrl+A | selecionar todos |
 | ↑ ↓ | andar pela lista |
 | Esc | limpar seleção |
+
+No player: Espaço pausa, ← → voltam/avançam 5s, J/L 10s, ↑ ↓ volume, F tela cheia, C troca a legenda, Shift+N próximo episódio, Esc sai.
 
 ## Desenvolvimento
 

@@ -1,7 +1,9 @@
 // "Assistir enquanto baixa": liga download sequencial, dá prioridade máxima
-// ao arquivo escolhido, espera um pedaço contínuo do começo e abre no MPV.
+// ao arquivo escolhido, espera um pedaço contínuo do começo e abre no player
+// interno (com ambient light) ou no MPV.
 
 import { qbt, sys, isTauri, type TorrentFile } from "./api";
+import { media } from "./media";
 import { isVideo } from "./organize";
 import { isPaused } from "./format";
 import { store } from "./store.svelte";
@@ -25,32 +27,38 @@ export async function watchBiggest(hash: string) {
   return watch(hash, target);
 }
 
-export async function watch(hash: string, file: TorrentFile) {
+const shortName = (n: string) => n.split(/[/\\]/).pop() ?? n;
+
+export async function watch(hash: string, file: TorrentFile, opts: { forceMpv?: boolean } = {}) {
   if (!isTauri) {
-    store.toast("Abrir no player só funciona no app desktop", "erro");
+    store.toast("Assistir só funciona no app desktop", "erro");
     return;
   }
   const key = `${hash}:${file.index}`;
   if (running.has(key)) return;
   running.add(key);
-  const short = file.name.split(/[/\\]/).pop() ?? file.name;
+  const short = shortName(file.name);
+  const internal = store.settings.playerMode === "interno" && !opts.forceMpv;
   const tid = store.toast(`Preparando ${short}…`, "info", 0);
   let cancelled = false;
   store.updateToast(tid, { action: { label: "Cancelar", run: () => (cancelled = true) } });
 
   try {
     const t = store.torrents[hash];
+    const props = await qbt.properties(hash);
+    const pieceSize = props.piece_size || 1 << 20;
+
     if (file.progress < 1) {
       if (t && !t.seq_dl) await qbt.toggleSequential([hash]);
       if (t && !t.f_l_piece_prio) await qbt.toggleFirstLast([hash]);
       if (file.priority !== 7) await qbt.filePrio(hash, [file.index], 7);
       if (t && isPaused(t.state)) await qbt.start([hash]);
 
-      const props = await qbt.properties(hash);
-      const pieceSize = props.piece_size || 1 << 20;
       const [first, last] = file.piece_range;
       const total = last - first + 1;
-      const wantBytes = Math.min(file.size * 0.05, store.settings.bufferMB * 1024 * 1024);
+      // o player interno espera sozinho pelas próximas partes; precisa de menos folga
+      const wantMB = internal ? Math.min(store.settings.bufferMB, 16) : store.settings.bufferMB;
+      const wantBytes = Math.min(file.size * 0.05, wantMB * 1024 * 1024);
       const need = Math.max(2, Math.min(total, Math.ceil(wantBytes / pieceSize)));
 
       for (;;) {
@@ -70,17 +78,53 @@ export async function watch(hash: string, file: TorrentFile) {
     }
 
     const tor = store.torrents[hash];
-    const props = await qbt.properties(hash);
-    const dirs = [props.download_path ?? "", tor?.download_path ?? "", props.save_path, tor?.save_path ?? ""];
+    const dirs = [props.download_path ?? "", tor?.download_path ?? "", props.save_path, tor?.save_path ?? ""].filter(Boolean);
     let path: string | null = null;
     for (let i = 0; i < 10 && !path; i++) {
       path = await sys.resolveFile(dirs, file.name);
       if (!path) await new Promise((r) => setTimeout(r, 800));
     }
     if (!path) throw new Error("Não achei o arquivo no disco");
-    await sys.openPlayer(store.settings.player, path, short);
-    store.dismiss(tid);
-    store.toast(`Abrindo ${short}`, "ok", 3000);
+
+    if (internal) {
+      const files = await qbt.files(hash);
+      const ordered = [...files].sort((a, b) => a.index - b.index);
+      let offset = 0;
+      for (const f of ordered) {
+        if (f.index === file.index) break;
+        offset += f.size;
+      }
+      const opened = await media.open({
+        hash,
+        dirs,
+        rel: file.name,
+        fileOffset: offset,
+        size: file.size,
+        pieceSize,
+        complete: file.progress >= 1,
+      });
+      if (store.player) await closePlayer();
+      store.player = {
+        hash,
+        fileIndex: file.index,
+        title: short.replace(/\.[^.]+$/, ""),
+        torrentName: tor?.name ?? "",
+        url: opened.url,
+        token: opened.token,
+        complete: file.progress >= 1,
+        fileOffset: offset,
+        pieceSize,
+        size: file.size,
+        dirs,
+        rel: file.name,
+        videos: videoFiles(files),
+      };
+      store.dismiss(tid);
+    } else {
+      await sys.openPlayer(store.settings.player, path, short);
+      store.dismiss(tid);
+      store.toast(`Abrindo ${short}`, "ok", 3000);
+    }
   } catch (e) {
     store.dismiss(tid);
     const msg = (e as Error).message ?? String(e);
@@ -88,4 +132,23 @@ export async function watch(hash: string, file: TorrentFile) {
   } finally {
     running.delete(key);
   }
+}
+
+export async function closePlayer() {
+  const p = store.player;
+  store.player = null;
+  if (p) await media.close(p.token);
+}
+
+/** Troca o player interno pelo MPV no mesmo arquivo */
+export async function openCurrentInMpv(at = 0) {
+  const p = store.player;
+  if (!p) return;
+  const path = await sys.resolveFile(p.dirs, p.rel);
+  await closePlayer();
+  if (!path) {
+    store.toast("Não achei o arquivo no disco", "erro");
+    return;
+  }
+  await sys.openPlayer(store.settings.player, path, p.title, at);
 }

@@ -17,6 +17,10 @@ export interface Settings {
   refreshMs: number;
   bufferMB: number;
   density: "confortavel" | "compacta";
+  playerMode: "interno" | "mpv";
+  ambient: number;
+  volume: number;
+  subLang: string;
 }
 
 const DEFAULTS: Settings = {
@@ -32,6 +36,10 @@ const DEFAULTS: Settings = {
   refreshMs: 1000,
   bufferMB: 40,
   density: "confortavel",
+  playerMode: "interno",
+  ambient: 0.75,
+  volume: 1,
+  subLang: "por",
 };
 
 function load<T>(key: string, fallback: T): T {
@@ -59,6 +67,24 @@ export interface Toast {
   tone: "info" | "ok" | "erro";
   progress?: number;
   action?: { label: string; run: () => void };
+}
+
+export interface PlayerSession {
+  hash: string;
+  fileIndex: number;
+  title: string;
+  torrentName: string;
+  url: string;
+  token: string;
+  complete: boolean;
+  fileOffset: number;
+  pieceSize: number;
+  size: number;
+  dirs: string[];
+  rel: string;
+  videos: import("./api").TorrentFile[];
+  /** só para testes no navegador */
+  probe?: import("./media").Probe;
 }
 
 export interface Sample {
@@ -94,6 +120,7 @@ class Store {
   focused = $state<string | null>(null);
   toasts = $state<Toast[]>([]);
   addOpen = $state<{ urls?: string; files?: string[] } | null>(null);
+  player = $state<PlayerSession | null>(null);
 
   private rid = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;

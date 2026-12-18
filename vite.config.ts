@@ -7,6 +7,11 @@ const qbt = process.env.QBT_URL || "http://127.0.0.1:8080";
 export default defineConfig({
   plugins: [svelte()],
   clearScreen: false,
+  optimizeDeps: {
+    exclude: ["jassub"],
+    include: ["jassub > throughput", "jassub > abslink", "jassub > abslink/w3c", "jassub > lfa-ponyfill", "jassub > rvfc-polyfill"],
+  },
+  worker: { format: "es" },
   server: {
     port: 1420,
     strictPort: true,
