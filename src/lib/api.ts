@@ -339,8 +339,9 @@ function addFields(o: AddOptions): Params {
 export const sys = {
   findDefaults: () =>
     isTauri
-      ? invoke<{ qbittorrent: string | null; player: string | null }>("find_defaults")
-      : Promise.resolve({ qbittorrent: null, player: null }),
+      ? invoke<{ qbittorrent: string | null; player: string | null; lampiao: string | null }>("find_defaults")
+      : Promise.resolve({ qbittorrent: null, player: null, lampiao: null }),
+  launchApp: (exe: string, args: string[]) => invoke("launch_app", { exe, args }),
   launchQbt: (path: string) => invoke("launch_qbittorrent", { path }),
   resolveFile: (dirs: string[], rel: string) =>
     isTauri ? invoke<string | null>("resolve_file", { dirs, rel }) : Promise.resolve(null),

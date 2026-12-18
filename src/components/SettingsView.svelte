@@ -43,7 +43,7 @@
     }
   }
 
-  async function pickExe(field: "player" | "qbtPath") {
+  async function pickExe(field: "player" | "qbtPath" | "lampiaoPath") {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const r = await open({ filters: [{ name: "Programa", extensions: ["exe"] }] });
     if (typeof r === "string") {
@@ -135,14 +135,21 @@
       <div class="seg">
         <span>Onde assistir</span>
         <div class="segbtns">
-          <button class:on={store.settings.playerMode === "interno"} onclick={() => { store.settings.playerMode = "interno"; save(); }}>Player do Correnteza</button>
+          <button class:on={store.settings.playerMode === "lampiao"} onclick={() => { store.settings.playerMode = "lampiao"; save(); }}>Lampião</button>
           <button class:on={store.settings.playerMode === "mpv"} onclick={() => { store.settings.playerMode = "mpv"; save(); }}>MPV</button>
         </div>
       </div>
-      <p class="help">O player do Correnteza tem ambient light e lê as legendas e fontes de dentro do .mkv. Se um arquivo usar um formato que ele não toca (como áudio AC3/DTS), ele oferece abrir no MPV, que fica como reserva.</p>
+      <p class="help">O Lampião é o player baseado no VLC com ambient light. Enquanto o arquivo baixa, ele assiste pelo Correnteza e espera as partes que faltam.</p>
       {#if isTauri}
         <label class="col">
-          <span>MPV (reserva)</span>
+          <span>Lampião</span>
+          <div class="inline">
+            <input class="field" bind:value={store.settings.lampiaoPath} onchange={save} placeholder="lampiao.exe" />
+            <button class="btn" onclick={() => pickExe("lampiaoPath")}>Procurar</button>
+          </div>
+        </label>
+        <label class="col">
+          <span>MPV</span>
           <div class="inline">
             <input class="field" bind:value={store.settings.player} onchange={save} placeholder="mpv.exe (vazio = player padrão do Windows)" />
             <button class="btn" onclick={() => pickExe("player")}>Procurar</button>

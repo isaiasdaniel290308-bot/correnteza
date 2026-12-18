@@ -17,10 +17,8 @@ export interface Settings {
   refreshMs: number;
   bufferMB: number;
   density: "confortavel" | "compacta";
-  playerMode: "interno" | "mpv";
-  ambient: number;
-  volume: number;
-  subLang: string;
+  playerMode: "lampiao" | "mpv";
+  lampiaoPath: string;
 }
 
 const DEFAULTS: Settings = {
@@ -36,11 +34,15 @@ const DEFAULTS: Settings = {
   refreshMs: 1000,
   bufferMB: 40,
   density: "confortavel",
-  playerMode: "interno",
-  ambient: 0.75,
-  volume: 1,
-  subLang: "por",
+  playerMode: "lampiao",
+  lampiaoPath: "",
 };
+
+function migrate(s: Settings): Settings {
+  // versões antigas tinham o player interno
+  if ((s.playerMode as string) !== "mpv") s.playerMode = "lampiao";
+  return s;
+}
 
 function load<T>(key: string, fallback: T): T {
   try {
@@ -69,24 +71,6 @@ export interface Toast {
   action?: { label: string; run: () => void };
 }
 
-export interface PlayerSession {
-  hash: string;
-  fileIndex: number;
-  title: string;
-  torrentName: string;
-  url: string;
-  token: string;
-  complete: boolean;
-  fileOffset: number;
-  pieceSize: number;
-  size: number;
-  dirs: string[];
-  rel: string;
-  videos: import("./api").TorrentFile[];
-  /** só para testes no navegador */
-  probe?: import("./media").Probe;
-}
-
 export interface Sample {
   t: number;
   dl: number;
@@ -98,7 +82,7 @@ const HISTORY = 600; // 10 min a 1 amostra/s
 // ---------------- estado ----------------
 
 class Store {
-  settings = $state<Settings>(load("correnteza.settings", DEFAULTS));
+  settings = $state<Settings>(migrate(load("correnteza.settings", DEFAULTS)));
   conn = $state<"desconectado" | "conectando" | "ok" | "erro">("desconectado");
   connError = $state("");
   version = $state({ app: "", api: "" });
@@ -120,7 +104,6 @@ class Store {
   focused = $state<string | null>(null);
   toasts = $state<Toast[]>([]);
   addOpen = $state<{ urls?: string; files?: string[] } | null>(null);
-  player = $state<PlayerSession | null>(null);
 
   private rid = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -196,10 +179,11 @@ class Store {
     this.rid = 0;
     this.torrents = {};
     sys.setCloseToTray(this.settings.closeToTray);
-    if (isTauri && !this.settings.qbtPath) {
+    if (isTauri && (!this.settings.qbtPath || !this.settings.lampiaoPath)) {
       const d = await sys.findDefaults();
-      if (d.qbittorrent) this.settings.qbtPath = d.qbittorrent;
+      if (d.qbittorrent && !this.settings.qbtPath) this.settings.qbtPath = d.qbittorrent;
       if (!this.settings.player && d.player) this.settings.player = d.player;
+      if (d.lampiao && !this.settings.lampiaoPath) this.settings.lampiaoPath = d.lampiao;
       this.saveSettings();
     }
     await this.tryConnect();

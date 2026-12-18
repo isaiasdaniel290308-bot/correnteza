@@ -277,6 +277,35 @@ fn which(bin: &str) -> Option<String> {
 struct Defaults {
     qbittorrent: Option<String>,
     player: Option<String>,
+    lampiao: Option<String>,
+}
+
+/// Abre um programa com argumentos (usado para o Lampião)
+#[tauri::command]
+fn launch_app(exe: String, args: Vec<String>) -> Result<(), String> {
+    if !Path::new(&exe).exists() {
+        return Err(format!("Não achei {}", exe));
+    }
+    Command::new(&exe).args(args).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn find_lampiao() -> Option<String> {
+    if cfg!(windows) {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
+        for c in [
+            format!("{}\\Programs\\Lampiao\\lampiao.exe", local),
+            format!("{}\\Lampiao\\lampiao.exe", pf),
+        ] {
+            if Path::new(&c).exists() {
+                return Some(c);
+            }
+        }
+        None
+    } else {
+        which("lampiao")
+    }
 }
 
 #[tauri::command]
@@ -317,6 +346,7 @@ fn find_defaults() -> Defaults {
     Defaults {
         qbittorrent: qbt,
         player,
+        lampiao: find_lampiao(),
     }
 }
 
@@ -434,6 +464,7 @@ pub fn run() {
             open_player,
             reveal_path,
             open_url,
+            launch_app,
             find_defaults,
             set_close_to_tray,
             take_pending_args,

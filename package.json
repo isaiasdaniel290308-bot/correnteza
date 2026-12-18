@@ -1,6 +1,6 @@
 {
   "name": "correnteza",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "",
   "scripts": {
     "dev": "vite",
@@ -20,8 +20,7 @@
     "@fontsource/ibm-plex-sans": "^5.3.1",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
-    "@tauri-apps/plugin-notification": "^2.8.1",
-    "jassub": "^2.5.38"
+    "@tauri-apps/plugin-notification": "^2.8.1"
   },
   "type": "module",
   "private": true

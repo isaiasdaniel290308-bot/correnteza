@@ -1,12 +1,15 @@
 // "Assistir enquanto baixa": liga download sequencial, dá prioridade máxima
-// ao arquivo escolhido, espera um pedaço contínuo do começo e abre no player
-// interno (com ambient light) ou no MPV.
+// ao arquivo escolhido, espera um pedaço contínuo do começo e abre no Lampião
+// (player baseado no VLC, com ambient light) ou no MPV.
 
 import { qbt, sys, isTauri, type TorrentFile } from "./api";
 import { media } from "./media";
 import { isVideo } from "./organize";
 import { isPaused } from "./format";
 import { store } from "./store.svelte";
+import { openUrl } from "./api";
+
+const LAMPIAO_RELEASES = "https://github.com/isaiasdaniel290308-bot/correnteza/releases";
 
 const running = new Set<string>();
 
@@ -38,7 +41,15 @@ export async function watch(hash: string, file: TorrentFile, opts: { forceMpv?: 
   if (running.has(key)) return;
   running.add(key);
   const short = shortName(file.name);
-  const internal = store.settings.playerMode === "interno" && !opts.forceMpv;
+  const lampiao = store.settings.playerMode === "lampiao" && !opts.forceMpv;
+  if (lampiao && !store.settings.lampiaoPath) {
+    running.delete(key);
+    store.toast("O Lampião não está instalado. Baixe o instalador ou escolha o MPV em Ajustes.", "erro", 9000, {
+      label: "Baixar",
+      run: () => openUrl(LAMPIAO_RELEASES),
+    });
+    return;
+  }
   const tid = store.toast(`Preparando ${short}…`, "info", 0);
   let cancelled = false;
   store.updateToast(tid, { action: { label: "Cancelar", run: () => (cancelled = true) } });
@@ -56,8 +67,8 @@ export async function watch(hash: string, file: TorrentFile, opts: { forceMpv?: 
 
       const [first, last] = file.piece_range;
       const total = last - first + 1;
-      // o player interno espera sozinho pelas próximas partes; precisa de menos folga
-      const wantMB = internal ? Math.min(store.settings.bufferMB, 16) : store.settings.bufferMB;
+      // o Lampião lê pelo servidor do Correnteza, que espera as próximas partes: precisa de menos folga
+      const wantMB = lampiao ? Math.min(store.settings.bufferMB, 16) : store.settings.bufferMB;
       const wantBytes = Math.min(file.size * 0.05, wantMB * 1024 * 1024);
       const need = Math.max(2, Math.min(total, Math.ceil(wantBytes / pieceSize)));
 
@@ -86,40 +97,32 @@ export async function watch(hash: string, file: TorrentFile, opts: { forceMpv?: 
     }
     if (!path) throw new Error("Não achei o arquivo no disco");
 
-    if (internal) {
-      const files = await qbt.files(hash);
-      const ordered = [...files].sort((a, b) => a.index - b.index);
-      let offset = 0;
-      for (const f of ordered) {
-        if (f.index === file.index) break;
-        offset += f.size;
+    if (lampiao) {
+      const exe = store.settings.lampiaoPath;
+      if (file.progress >= 1) {
+        // arquivo pronto: abre direto (a pasta vira a lista de episódios)
+        await sys.launchApp(exe, [path]);
+      } else {
+        const files = await qbt.files(hash);
+        const ordered = [...files].sort((a, b) => a.index - b.index);
+        let offset = 0;
+        for (const f of ordered) {
+          if (f.index === file.index) break;
+          offset += f.size;
+        }
+        const opened = await media.open({
+          hash,
+          dirs,
+          rel: file.name,
+          fileOffset: offset,
+          size: file.size,
+          pieceSize,
+          complete: false,
+        });
+        await sys.launchApp(exe, [opened.url, "--title", short.replace(/\.[^.]+$/, ""), "--key", `${hash}:${file.index}`]);
       }
-      const opened = await media.open({
-        hash,
-        dirs,
-        rel: file.name,
-        fileOffset: offset,
-        size: file.size,
-        pieceSize,
-        complete: file.progress >= 1,
-      });
-      if (store.player) await closePlayer();
-      store.player = {
-        hash,
-        fileIndex: file.index,
-        title: short.replace(/\.[^.]+$/, ""),
-        torrentName: tor?.name ?? "",
-        url: opened.url,
-        token: opened.token,
-        complete: file.progress >= 1,
-        fileOffset: offset,
-        pieceSize,
-        size: file.size,
-        dirs,
-        rel: file.name,
-        videos: videoFiles(files),
-      };
       store.dismiss(tid);
+      store.toast(`Abrindo ${short} no Lampião`, "ok", 3000);
     } else {
       await sys.openPlayer(store.settings.player, path, short);
       store.dismiss(tid);
@@ -134,21 +137,3 @@ export async function watch(hash: string, file: TorrentFile, opts: { forceMpv?: 
   }
 }
 
-export async function closePlayer() {
-  const p = store.player;
-  store.player = null;
-  if (p) await media.close(p.token);
-}
-
-/** Troca o player interno pelo MPV no mesmo arquivo */
-export async function openCurrentInMpv(at = 0) {
-  const p = store.player;
-  if (!p) return;
-  const path = await sys.resolveFile(p.dirs, p.rel);
-  await closePlayer();
-  if (!path) {
-    store.toast("Não achei o arquivo no disco", "erro");
-    return;
-  }
-  await sys.openPlayer(store.settings.player, path, p.title, at);
-}

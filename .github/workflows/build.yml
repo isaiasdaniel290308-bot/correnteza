@@ -41,3 +41,55 @@ jobs:
         with:
           name: Correnteza-instalador
           path: src-tauri/target/release/bundle/nsis/*.exe
+
+  lampiao:
+    runs-on: windows-latest
+    env:
+      VLC_VERSION: "3.0.21"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: lampiao -> target
+
+      - name: Compilar o Lampião
+        working-directory: lampiao
+        run: cargo build --release
+
+      - name: Juntar com a libVLC
+        shell: pwsh
+        run: |
+          $v = $env:VLC_VERSION
+          Invoke-WebRequest "https://download.videolan.org/pub/videolan/vlc/$v/win64/vlc-$v-win64.zip" -OutFile vlc.zip
+          Expand-Archive vlc.zip -DestinationPath vlcx
+          $src = "vlcx/vlc-$v"
+          New-Item -ItemType Directory -Force dist-lampiao/vlc | Out-Null
+          Copy-Item lampiao/target/release/lampiao.exe dist-lampiao/
+          Copy-Item "$src/libvlc.dll", "$src/libvlccore.dll" dist-lampiao/vlc/
+          Copy-Item -Recurse "$src/plugins" dist-lampiao/vlc/plugins
+          # partes do VLC que o Lampião não usa (interface Qt, scripts, skins)
+          Remove-Item -Recurse -Force dist-lampiao/vlc/plugins/gui, dist-lampiao/vlc/plugins/lua -ErrorAction SilentlyContinue
+          $ver = (Select-String -Path lampiao/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "LAMPIAO_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Gerar o instalador
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          & $iscc lampiao/installer.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lampiao-instalador
+          path: dist-installer/*.exe
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: lampiao-v${{ env.LAMPIAO_VERSION }}-build${{ github.run_number }}
+          name: Lampião v${{ env.LAMPIAO_VERSION }} (build ${{ github.run_number }})
+          body: Player de vídeo baseado no VLC, com ambient light. Baixe o arquivo Lampiao_..._x64-setup.exe abaixo e instale.
+          files: dist-installer/*.exe
