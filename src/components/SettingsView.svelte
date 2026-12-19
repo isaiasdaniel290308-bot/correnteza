@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { store } from "../lib/store.svelte";
+  import { store, setHiddenQbt } from "../lib/store.svelte";
   import { qbt, isTauri } from "../lib/api";
   import { categoryColor, KINDS } from "../lib/organize";
   import Icon from "./Icon.svelte";
@@ -212,7 +212,16 @@
             <button class="btn" onclick={() => pickExe("qbtPath")}>Procurar</button>
           </div>
         </label>
-        <label class="row check"><input type="checkbox" bind:checked={store.settings.autoLaunch} /> Abrir o qBittorrent junto se ele estiver fechado</label>
+        <label class="row check">
+          <input type="checkbox" checked={store.settings.hiddenQbt} onchange={(e) => setHiddenQbt((e.currentTarget as HTMLInputElement).checked)} />
+          <div>
+            <div>Deixar o qBittorrent escondido</div>
+            <div class="help">O Correnteza abre o qBittorrent sem janela nem ícone na bandeja e fecha ele quando você sai pelo menu da bandeja. Desligando, ele volta a abrir com a janela normal.</div>
+          </div>
+        </label>
+        {#if !store.settings.hiddenQbt}
+          <label class="row check"><input type="checkbox" bind:checked={store.settings.autoLaunch} /> Abrir o qBittorrent junto se ele estiver fechado</label>
+        {/if}
       {/if}
       <div class="btns">
         <button class="btn" onclick={() => { save(); store.start(); }}><Icon name="refresh" size={14} /> Salvar e reconectar</button>

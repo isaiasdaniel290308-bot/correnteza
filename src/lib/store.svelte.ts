@@ -10,6 +10,8 @@ export interface Settings {
   password: string;
   qbtPath: string;
   autoLaunch: boolean;
+  /** o Correnteza abre o qBittorrent sem janela e fecha ele junto */
+  hiddenQbt: boolean;
   player: string;
   autoOrganize: boolean;
   notifyDone: boolean;
@@ -27,6 +29,7 @@ const DEFAULTS: Settings = {
   password: "",
   qbtPath: "",
   autoLaunch: true,
+  hiddenQbt: true,
   player: "",
   autoOrganize: true,
   notifyDone: true,
@@ -108,6 +111,8 @@ class Store {
   private rid = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private launched = false;
+  private launchedAt = 0;
+  private hidOnce = false;
   private failures = 0;
   private processed = new Set<string>(JSON.parse(localStorage.getItem("correnteza.organized") || "null") ?? []);
   private firstOrganizeRun = localStorage.getItem("correnteza.organized") === null;
@@ -196,11 +201,51 @@ class Store {
       this.version = await qbt.version();
       this.conn = "ok";
       this.failures = 0;
+      if (isTauri) {
+        if (this.settings.hiddenQbt && !this.hidOnce) {
+          this.hidOnce = true;
+          sys.qbtHideNow(); // já estava aberto: some com a janela dele
+        } else if (!this.settings.hiddenQbt) sys.qbtSetManaged(false);
+      }
       this.poll();
     } catch (e) {
       const msg = String((e as Error).message ?? e);
       const unreachable = /error sending|connect|Failed to fetch|refused|timed out|ECONN|502|504/i.test(msg);
-      if (unreachable && isTauri && this.settings.autoLaunch && this.settings.qbtPath && !this.launched) {
+      if (unreachable && isTauri && this.settings.hiddenQbt) {
+        if (!this.settings.qbtPath) {
+          this.conn = "erro";
+          this.connError = "semqbt";
+          return;
+        }
+        if (!this.launched) {
+          this.launched = true;
+          this.launchedAt = Date.now();
+          this.hidOnce = true;
+          this.conn = "conectando";
+          this.connError = "Iniciando o qBittorrent escondido…";
+          try {
+            const port = await sys.qbtStartHidden(this.settings.qbtPath, portOf(this.settings.url));
+            const url = `http://127.0.0.1:${port}`;
+            if (portOf(this.settings.url) !== port || !/127\.0\.0\.1|localhost/.test(this.settings.url)) {
+              this.settings.url = url;
+              this.saveSettings();
+            }
+          } catch (err) {
+            this.conn = "erro";
+            this.connError = String(err);
+            return;
+          }
+          this.timer = setTimeout(() => this.tryConnect(), 1500);
+          return;
+        }
+        // o qBittorrent pode levar alguns segundos para subir
+        if (Date.now() - this.launchedAt < 40000) {
+          this.conn = "conectando";
+          this.timer = setTimeout(() => this.tryConnect(), 1000);
+          return;
+        }
+      }
+      if (unreachable && isTauri && !this.settings.hiddenQbt && this.settings.autoLaunch && this.settings.qbtPath && !this.launched) {
         this.launched = true;
         this.conn = "conectando";
         this.connError = "Abrindo o qBittorrent…";
@@ -410,6 +455,55 @@ class Store {
       this.toast(`${label}: ${(e as Error).message ?? e}`, "erro", 7000);
     }
   }
+}
+
+function portOf(url: string): number {
+  try {
+    const u = new URL(url);
+    return Number(u.port) || (u.protocol === "https:" ? 443 : 80);
+  } catch {
+    return 8080;
+  }
+}
+
+/** Liga/desliga o modo escondido. Desligar fecha o qBittorrent, devolve a janela dele e abre de novo normal. */
+export async function setHiddenQbt(on: boolean) {
+  store.settings.hiddenQbt = on;
+  store.saveSettings();
+  if (!isTauri) return;
+  if (on) {
+    await sys.qbtSetManaged(true);
+    await sys.qbtHideNow();
+    store.toast("Pronto: o qBittorrent vai ficar escondido e fechar junto com o Correnteza", "ok");
+    return;
+  }
+  await sys.qbtSetManaged(false);
+  const exe = store.settings.qbtPath;
+  try {
+    await qbt.shutdown();
+  } catch {
+    /* já estava fechado */
+  }
+  // espera ele fechar e regravar a configuração
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      await qbt.version();
+    } catch {
+      break;
+    }
+  }
+  await new Promise((r) => setTimeout(r, 1200));
+  try {
+    if (exe) {
+      await sys.qbtRestoreWindow(exe);
+      await sys.launchQbt(exe);
+    }
+    store.toast("O qBittorrent voltou a abrir com a janela dele", "ok");
+  } catch (e) {
+    store.toast(`Não deu para reabrir o qBittorrent: ${e}`, "erro", 7000);
+  }
+  store.start();
 }
 
 export function splitTags(tags: string | undefined): string[] {

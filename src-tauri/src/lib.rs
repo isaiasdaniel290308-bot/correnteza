@@ -1,5 +1,6 @@
 pub mod media;
 pub mod mkv;
+pub mod qbt_host;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,6 +27,8 @@ pub(crate) struct Qbt {
 
 struct AppFlags {
     close_to_tray: AtomicBool,
+    /// o Correnteza abriu o qBittorrent escondido e deve fechar ele junto
+    managed_qbt: AtomicBool,
     pending_args: Mutex<Vec<String>>,
 }
 
@@ -122,6 +125,54 @@ async fn qbt_add_files(
     let status = resp.status().as_u16();
     let body = resp.text().await.map_err(|e| e.to_string())?;
     Ok(QbtResponse { status, body })
+}
+
+/// Abre o qBittorrent sem janela. Devolve a porta da interface web.
+#[tauri::command]
+fn qbt_start_hidden(flags: State<'_, AppFlags>, exe: String, port: u16) -> Result<u16, String> {
+    let port = qbt_host::prepare_hidden(&exe, port)?;
+    qbt_host::launch(&exe)?;
+    qbt_host::hide_for(45);
+    flags.managed_qbt.store(true, Ordering::Relaxed);
+    Ok(port)
+}
+
+/// qBittorrent já estava aberto: esconde a janela dele agora
+#[tauri::command]
+fn qbt_hide_now(flags: State<'_, AppFlags>) -> usize {
+    flags.managed_qbt.store(true, Ordering::Relaxed);
+    qbt_host::hide_for(8);
+    qbt_host::hide_main_windows()
+}
+
+#[tauri::command]
+fn qbt_set_managed(flags: State<'_, AppFlags>, value: bool) {
+    flags.managed_qbt.store(value, Ordering::Relaxed);
+}
+
+/// Desliga o modo escondido: devolve as opções de janela de antes
+#[tauri::command]
+fn qbt_restore_window(exe: String) -> Result<(), String> {
+    qbt_host::restore_window_options(&exe)
+}
+
+/// Pede para o qBittorrent fechar (pela interface web)
+async fn shutdown_qbt(app: &AppHandle) {
+    let qbt = app.state::<Qbt>();
+    let base = qbt.base.lock().unwrap().clone();
+    let client = qbt.client.lock().unwrap().clone();
+    if base.is_empty() {
+        return;
+    }
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        client
+            .post(format!("{}/api/v2/app/shutdown", base))
+            .header("Referer", &base)
+            .header("Origin", &base)
+            .send(),
+    )
+    .await;
 }
 
 #[tauri::command]
@@ -402,6 +453,7 @@ pub fn run() {
         })
         .manage(AppFlags {
             close_to_tray: AtomicBool::new(true),
+            managed_qbt: AtomicBool::new(false),
             pending_args: Mutex::new(torrent_args(&initial)),
         })
         .setup(|app| {
@@ -428,7 +480,15 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if app.state::<AppFlags>().managed_qbt.load(Ordering::Relaxed) {
+                                shutdown_qbt(&app).await;
+                            }
+                            app.exit(0);
+                        });
+                    }
                     other => {
                         let _ = app.emit("tray-action", other.to_string());
                     }
@@ -465,6 +525,10 @@ pub fn run() {
             reveal_path,
             open_url,
             launch_app,
+            qbt_start_hidden,
+            qbt_hide_now,
+            qbt_set_managed,
+            qbt_restore_window,
             find_defaults,
             set_close_to_tray,
             take_pending_args,

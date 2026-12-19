@@ -7,14 +7,9 @@ Interface nova para o qBittorrent. O qBittorrent continua fazendo o download por
 1. Precisa ter **Node.js** (nodejs.org, versão LTS) e **Rust** (rustup.rs, com o Visual Studio Build Tools que ele pede).
 2. Dê dois cliques em `COMPILAR.bat`. No fim abre a pasta com o instalador `Correnteza_0.1.0_x64-setup.exe`.
 
-## Ligar a interface web do qBittorrent (uma vez só)
+## qBittorrent escondido
 
-No qBittorrent: **Ferramentas → Opções → Interface Web**
-
-- marque a interface web, porta **8080**
-- marque **Ignorar autenticação para clientes no localhost** (ou ponha usuário e senha no Correnteza)
-
-Em **Comportamento**, ligue *mostrar ícone na área de notificação*, *minimizar para a área de notificação* e *iniciar minimizado* para o qBittorrent ficar escondido. O Correnteza abre o qBittorrent sozinho se ele estiver fechado.
+O Correnteza usa o qBittorrent como motor, mas você não precisa abrir ele. Basta ter o qBittorrent instalado: o Correnteza liga a interface web dele sozinho, abre ele sem janela e sem ícone na bandeja, e fecha ele quando você sai pelo menu da bandeja (Sair). A configuração original fica guardada em `qBittorrent.ini.antes-do-correnteza`, ao lado do arquivo de configuração. Para voltar ao normal, desligue "Deixar o qBittorrent escondido" em Ajustes.
 
 ## O que tem
 

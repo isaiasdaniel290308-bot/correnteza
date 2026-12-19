@@ -1,8 +1,20 @@
 <script lang="ts">
   import { store } from "../lib/store.svelte";
-  import { isTauri } from "../lib/api";
+  import { isTauri, openUrl } from "../lib/api";
 
   let showForm = $state(false);
+
+  const noQbt = $derived(store.connError === "semqbt");
+  const hidden = $derived(isTauri && store.settings.hiddenQbt);
+
+  async function pickQbt() {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({ filters: [{ name: "qBittorrent", extensions: ["exe"] }] });
+    if (typeof r === "string") {
+      store.settings.qbtPath = r;
+      save();
+    }
+  }
 
   function save() {
     store.saveSettings();
@@ -18,8 +30,16 @@
       <path d="M4 17.5c2.7-2.5 5.3 2.5 8 0s5.3 2.5 8 0" stroke="var(--accent)" opacity=".3" />
     </svg>
 
-    {#if store.conn === "conectando" && !showForm}
-      <h1>Conectando ao qBittorrent</h1>
+    {#if noQbt}
+      <h1>Falta o qBittorrent</h1>
+      <p class="dim">O Correnteza usa o qBittorrent por trás, escondido. Instale ele uma vez e pronto: você não vai precisar abrir.</p>
+      <div class="form">
+        <button class="btn primary wide" onclick={() => openUrl("https://www.qbittorrent.org/download")}>Baixar o qBittorrent</button>
+        <button class="btn wide" onclick={pickQbt}>Já tenho: escolher o qbittorrent.exe</button>
+        <button class="btn ghost wide" onclick={save}>Tentar de novo</button>
+      </div>
+    {:else if store.conn === "conectando" && !showForm}
+      <h1>{hidden ? "Ligando o motor de downloads" : "Conectando ao qBittorrent"}</h1>
       <p class="dim">{store.connError || store.settings.url}</p>
       <div class="pulse"><i></i></div>
       <button class="btn ghost" onclick={() => (showForm = true)}>Mudar conexão</button>
@@ -51,6 +71,7 @@
         <button class="btn primary wide" onclick={save}>Conectar</button>
       </div>
 
+      {#if !hidden}
       <details>
         <summary>Primeira vez? Como ligar a interface web</summary>
         <ol>
@@ -60,6 +81,7 @@
           <li>Em <b>Comportamento</b>, ligue <b>Fechar para a área de notificação</b> e <b>Iniciar minimizado</b> para ele ficar escondido.</li>
         </ol>
       </details>
+      {/if}
     {/if}
   </div>
 </div>

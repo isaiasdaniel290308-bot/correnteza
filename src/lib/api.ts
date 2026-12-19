@@ -238,6 +238,7 @@ export const qbt = {
     return { app: app.trim(), api: webApi };
   },
   preferences: () => json<Record<string, unknown>>("app/preferences"),
+  shutdown: () => post("app/shutdown"),
   setPreferences: (prefs: Record<string, unknown>) => post("app/setPreferences", { json: JSON.stringify(prefs) }),
   maindata: (rid: number) => json<MainData>("sync/maindata", { rid }),
   files: (hash: string) => json<TorrentFile[]>("torrents/files", { hash }),
@@ -342,6 +343,10 @@ export const sys = {
       ? invoke<{ qbittorrent: string | null; player: string | null; lampiao: string | null }>("find_defaults")
       : Promise.resolve({ qbittorrent: null, player: null, lampiao: null }),
   launchApp: (exe: string, args: string[]) => invoke("launch_app", { exe, args }),
+  qbtStartHidden: (exe: string, port: number) => invoke<number>("qbt_start_hidden", { exe, port }),
+  qbtHideNow: () => (isTauri ? invoke<number>("qbt_hide_now") : Promise.resolve(0)),
+  qbtSetManaged: (value: boolean) => (isTauri ? invoke("qbt_set_managed", { value }) : Promise.resolve()),
+  qbtRestoreWindow: (exe: string) => invoke("qbt_restore_window", { exe }),
   launchQbt: (path: string) => invoke("launch_qbittorrent", { path }),
   resolveFile: (dirs: string[], rel: string) =>
     isTauri ? invoke<string | null>("resolve_file", { dirs, rel }) : Promise.resolve(null),
