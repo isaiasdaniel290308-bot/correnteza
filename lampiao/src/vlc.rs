@@ -153,30 +153,120 @@ impl Api {
 /// Lado do quadro reduzido usado no ambient light
 pub const AMB_W: usize = 32;
 pub const AMB_H: usize = 18;
-/// Maior largura entregue pelo VLC (vídeos maiores são reduzidos para poupar CPU)
-const MAX_W: u32 = 1920;
 
-pub struct Frame {
-    pub width: usize,
-    pub height: usize,
-    /// RGBA, linha a linha
-    pub pixels: Vec<u8>,
-    pub serial: u64,
-    pub ambient: Vec<u8>,
-    pub ambient_serial: u64,
+/// Formatos que a GPU sabe desenhar. Pedimos ao VLC o mesmo formato que o
+/// decodificador produz, para ele não converter nada no processador.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fourcc {
+    Nv12,
+    P010,
+    I420,
+    I0AL,
 }
 
-/// Buffer onde o VLC escreve o quadro. Só o thread de vídeo do VLC mexe nele
-/// (format -> lock -> unlock -> display), então não precisa de trava.
-struct WriteBuf(std::cell::UnsafeCell<Vec<u8>>);
-unsafe impl Sync for WriteBuf {}
-unsafe impl Send for WriteBuf {}
+impl Fourcc {
+    fn code(self) -> &'static [u8; 4] {
+        match self {
+            Fourcc::Nv12 => b"NV12",
+            Fourcc::P010 => b"P010",
+            Fourcc::I420 => b"I420",
+            Fourcc::I0AL => b"I0AL",
+        }
+    }
+    pub fn is_10bit(self) -> bool {
+        matches!(self, Fourcc::P010 | Fourcc::I0AL)
+    }
+    /// Escolhe o formato a pedir a partir do que o decodificador oferece
+    fn choose(src: &[u8; 4]) -> Fourcc {
+        match src {
+            b"NV12" => Fourcc::Nv12,
+            b"P010" | b"P016" | b"NV16" => Fourcc::P010,
+            b"I0AL" | b"I0AB" | b"I2AL" | b"I4AL" | b"I09L" | b"I42N" => Fourcc::I0AL,
+            _ => {
+                let s = String::from_utf8_lossy(src).to_uppercase();
+                if s.contains("10") || s.contains("AL") {
+                    Fourcc::P010
+                } else {
+                    Fourcc::I420
+                }
+            }
+        }
+    }
+}
 
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub fourcc: Fourcc,
+    pub width: usize,
+    pub height: usize,
+    pub planes: usize,
+    pub semi_planar: bool,
+    pub bytes_per_sample: usize,
+    pub pitch: [usize; 3],
+    pub plane_w: [usize; 3],
+    pub plane_h: [usize; 3],
+    pub offset: [usize; 3],
+    pub total: usize,
+}
+
+impl Layout {
+    fn new(fourcc: Fourcc, w: usize, h: usize) -> Layout {
+        let bps = if fourcc.is_10bit() { 2 } else { 1 };
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let align = |v: usize| v.div_ceil(32) * 32;
+        let mut l = Layout {
+            fourcc,
+            width: w,
+            height: h,
+            planes: 0,
+            semi_planar: false,
+            bytes_per_sample: bps,
+            pitch: [0; 3],
+            plane_w: [0; 3],
+            plane_h: [0; 3],
+            offset: [0; 3],
+            total: 0,
+        };
+        match fourcc {
+            Fourcc::Nv12 | Fourcc::P010 => {
+                l.planes = 2;
+                l.semi_planar = true;
+                l.pitch = [align(w * bps), align(cw * 2 * bps), 0];
+                l.plane_w = [w, cw, 0];
+                l.plane_h = [h, ch, 0];
+            }
+            Fourcc::I420 | Fourcc::I0AL => {
+                l.planes = 3;
+                l.pitch = [align(w * bps), align(cw * bps), align(cw * bps)];
+                l.plane_w = [w, cw, cw];
+                l.plane_h = [h, ch, ch];
+            }
+        }
+        let mut off = 0;
+        for i in 0..l.planes {
+            l.offset[i] = off;
+            off += l.pitch[i] * l.plane_h[i];
+        }
+        l.total = off;
+        l
+    }
+}
+
+pub struct VideoFrame {
+    pub layout: Layout,
+    pub data: Vec<u8>,
+}
+
+/// Troca de quadros sem cópia: o VLC escreve num buffer livre, entrega pronto,
+/// a interface pega o mais novo e devolve o buffer usado para reaproveitar.
 struct Shared {
-    write: WriteBuf,
-    frame: Mutex<Frame>,
-    dims: Mutex<(usize, usize)>,
+    layout: Mutex<Option<Layout>>,
+    pool: Mutex<Vec<Vec<u8>>>,
+    writing: Mutex<Vec<(usize, Vec<u8>)>>,
+    ready: Mutex<Option<VideoFrame>>,
+    ambient: Mutex<(Vec<u8>, u64)>,
     last_amb: Mutex<Instant>,
+    hdr_hint: std::sync::atomic::AtomicBool,
     on_frame: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -189,23 +279,21 @@ unsafe extern "C" fn cb_format(
     lines: *mut c_uint,
 ) -> c_uint {
     let shared = &*(*opaque as *const Shared);
-    let (mut w, mut h) = (*width, *height);
+    let (w, h) = (*width as usize, *height as usize);
     if w == 0 || h == 0 {
         return 0;
     }
-    if w > MAX_W {
-        h = ((h as u64 * MAX_W as u64 / w as u64) as u32) & !1;
-        w = MAX_W;
+    let mut src = [0u8; 4];
+    std::ptr::copy_nonoverlapping(chroma as *const u8, src.as_mut_ptr(), 4);
+    let fourcc = Fourcc::choose(&src);
+    let l = Layout::new(fourcc, w, h);
+    std::ptr::copy_nonoverlapping(fourcc.code().as_ptr() as *const c_char, chroma, 4);
+    for i in 0..l.planes {
+        *pitches.add(i) = l.pitch[i] as c_uint;
+        *lines.add(i) = l.plane_h[i] as c_uint;
     }
-    // "RGBA" = R, G, B, A em sequência
-    std::ptr::copy_nonoverlapping(b"RGBA".as_ptr() as *const c_char, chroma, 4);
-    *width = w;
-    *height = h;
-    *pitches = w * 4;
-    *lines = h;
-    let size = (w * h * 4) as usize;
-    *shared.write.0.get() = vec![255u8; size];
-    *shared.dims.lock().unwrap() = (w as usize, h as usize);
+    *shared.layout.lock().unwrap() = Some(l);
+    shared.pool.lock().unwrap().clear();
     1
 }
 
@@ -213,68 +301,115 @@ unsafe extern "C" fn cb_cleanup(_opaque: *mut c_void) {}
 
 unsafe extern "C" fn cb_lock(opaque: *mut c_void, planes: *mut *mut c_void) -> *mut c_void {
     let shared = &*(opaque as *const Shared);
-    let buf = &mut *shared.write.0.get();
-    *planes = buf.as_mut_ptr() as *mut c_void;
-    std::ptr::null_mut()
+    let Some(l) = *shared.layout.lock().unwrap() else {
+        return std::ptr::null_mut();
+    };
+    let mut buf = shared
+        .pool
+        .lock()
+        .unwrap()
+        .pop()
+        .filter(|b| b.len() == l.total)
+        .unwrap_or_else(|| vec![0u8; l.total]);
+    let base = buf.as_mut_ptr();
+    for i in 0..l.planes {
+        *planes.add(i) = base.add(l.offset[i]) as *mut c_void;
+    }
+    let id = base as usize;
+    shared.writing.lock().unwrap().push((id, buf));
+    id as *mut c_void
 }
 
 unsafe extern "C" fn cb_unlock(_opaque: *mut c_void, _pic: *mut c_void, _planes: *const *mut c_void) {}
 
-unsafe extern "C" fn cb_display(opaque: *mut c_void, _pic: *mut c_void) {
+unsafe extern "C" fn cb_display(opaque: *mut c_void, pic: *mut c_void) {
     let shared = &*(opaque as *const Shared);
-    let (w, h) = *shared.dims.lock().unwrap();
-    let src = &*shared.write.0.get();
-    if src.len() < w * h * 4 {
+    let Some(l) = *shared.layout.lock().unwrap() else { return };
+    let id = pic as usize;
+    let buf = {
+        let mut w = shared.writing.lock().unwrap();
+        let Some(i) = w.iter().position(|(k, _)| *k == id) else { return };
+        w.swap_remove(i).1
+    };
+    if buf.len() != l.total {
         return;
     }
-    let mut f = shared.frame.lock().unwrap();
-    f.width = w;
-    f.height = h;
-    f.pixels.clear();
-    f.pixels.extend_from_slice(&src[..w * h * 4]);
-    f.serial += 1;
-    let mut last = shared.last_amb.lock().unwrap();
-    if last.elapsed().as_millis() >= 120 {
-        *last = Instant::now();
-        f.ambient = downscale(src, w, h);
-        f.ambient_serial += 1;
+    {
+        let mut last = shared.last_amb.lock().unwrap();
+        if last.elapsed().as_millis() >= 120 {
+            *last = Instant::now();
+            let hdr = l.fourcc.is_10bit() && (shared.hdr_hint.load(std::sync::atomic::Ordering::Relaxed) || l.height >= 2000);
+            let small = downscale_yuv(&buf, &l, hdr);
+            let mut a = shared.ambient.lock().unwrap();
+            a.0 = small;
+            a.1 += 1;
+        }
     }
-    drop(last);
-    drop(f);
+    let old = shared.ready.lock().unwrap().replace(VideoFrame { layout: l, data: buf });
+    if let Some(o) = old {
+        // a interface não pegou o anterior a tempo: reaproveita
+        shared.pool.lock().unwrap().push(o.data);
+    }
     (shared.on_frame)();
 }
 
-/// Média de blocos: reduz o quadro para AMB_W x AMB_H
-fn downscale(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+/// Reduz o quadro YUV para AMB_W x AMB_H em RGB (para o brilho em volta)
+fn downscale_yuv(buf: &[u8], l: &Layout, hdr: bool) -> Vec<u8> {
+    let bps = l.bytes_per_sample;
+    let sample = |plane: usize, x: usize, y: usize, comp: usize| -> f32 {
+        let comps = if l.semi_planar && plane == 1 { 2 } else { 1 };
+        let i = l.offset[plane] + y * l.pitch[plane] + (x * comps + comp) * bps;
+        if bps == 1 {
+            buf[i] as f32 / 255.0
+        } else {
+            let v = u16::from_le_bytes([buf[i], buf[i + 1]]) as f32;
+            if l.fourcc == Fourcc::I0AL { v / 1023.0 } else { v / 65535.0 }
+        }
+    };
+    let (kr, kb) = if hdr || l.height >= 2000 {
+        (0.2627, 0.0593)
+    } else if l.height >= 600 {
+        (0.2126, 0.0722)
+    } else {
+        (0.299, 0.114)
+    };
     let mut out = vec![0u8; AMB_W * AMB_H * 4];
     for by in 0..AMB_H {
-        let y0 = by * h / AMB_H;
-        let y1 = ((by + 1) * h / AMB_H).max(y0 + 1);
         for bx in 0..AMB_W {
-            let x0 = bx * w / AMB_W;
-            let x1 = ((bx + 1) * w / AMB_W).max(x0 + 1);
-            let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
-            // amostra 1 a cada 4 pixels em cada direção (rápido e suficiente)
-            let mut y = y0;
-            while y < y1 {
-                let row = y * w * 4;
-                let mut x = x0;
-                while x < x1 {
-                    let i = row + x * 4;
-                    r += src[i] as u64;
-                    g += src[i + 1] as u64;
-                    b += src[i + 2] as u64;
-                    n += 1;
-                    x += 4;
+            let (mut r, mut g, mut b) = (0f32, 0f32, 0f32);
+            let n = 3;
+            for sy in 0..n {
+                for sx in 0..n {
+                    let x = ((bx * n + sx) * 2 + 1) * l.width / (AMB_W * n * 2);
+                    let y = ((by * n + sy) * 2 + 1) * l.height / (AMB_H * n * 2);
+                    let yv = (sample(0, x, y, 0) - 16.0 / 255.0) * 255.0 / 219.0;
+                    let (u, v) = if l.semi_planar {
+                        (sample(1, x / 2, y / 2, 0), sample(1, x / 2, y / 2, 1))
+                    } else {
+                        (sample(1, x / 2, y / 2, 0), sample(2, x / 2, y / 2, 0))
+                    };
+                    let (cb, cr) = ((u - 0.5) * 255.0 / 224.0, (v - 0.5) * 255.0 / 224.0);
+                    let kg = 1.0 - kr - kb;
+                    let rr = yv + 2.0 * (1.0 - kr) * cr;
+                    let bb = yv + 2.0 * (1.0 - kb) * cb;
+                    let gg = (yv - kr * rr - kb * bb) / kg;
+                    r += rr;
+                    g += gg;
+                    b += bb;
                 }
-                y += 4;
+            }
+            let k = (n * n) as f32;
+            let mut px = [r / k, g / k, b / k];
+            if hdr {
+                // aproximação simples do PQ para o brilho (não precisa ser exata)
+                for c in px.iter_mut() {
+                    *c = (c.max(0.0) * 1.6).powf(1.35).min(1.0);
+                }
             }
             let o = (by * AMB_W + bx) * 4;
-            if n > 0 {
-                out[o] = (r / n) as u8;
-                out[o + 1] = (g / n) as u8;
-                out[o + 2] = (b / n) as u8;
-            }
+            out[o] = (px[0].clamp(0.0, 1.0) * 255.0) as u8;
+            out[o + 1] = (px[1].clamp(0.0, 1.0) * 255.0) as u8;
+            out[o + 2] = (px[2].clamp(0.0, 1.0) * 255.0) as u8;
             out[o + 3] = 255;
         }
     }
@@ -336,17 +471,13 @@ impl Player {
             }
             let mp = (api.mp_new)(inst);
             let shared = Box::into_raw(Box::new(Shared {
-                write: WriteBuf(std::cell::UnsafeCell::new(Vec::new())),
-                frame: Mutex::new(Frame {
-                    width: 0,
-                    height: 0,
-                    pixels: Vec::new(),
-                    serial: 0,
-                    ambient: vec![0; AMB_W * AMB_H * 4],
-                    ambient_serial: 0,
-                }),
-                dims: Mutex::new((0, 0)),
+                layout: Mutex::new(None),
+                pool: Mutex::new(Vec::new()),
+                writing: Mutex::new(Vec::new()),
+                ready: Mutex::new(None),
+                ambient: Mutex::new((vec![0; AMB_W * AMB_H * 4], 0)),
                 last_amb: Mutex::new(Instant::now()),
+                hdr_hint: std::sync::atomic::AtomicBool::new(false),
                 on_frame: Box::new(on_frame),
             }));
             (api.set_format_callbacks)(mp, Some(cb_format), Some(cb_cleanup));
@@ -381,8 +512,35 @@ impl Player {
         Ok(())
     }
 
-    pub fn frame(&self) -> std::sync::MutexGuard<'_, Frame> {
-        unsafe { (*self.shared).frame.lock().unwrap() }
+    /// Quadro mais novo, se chegou algum desde a última vez
+    pub fn take_frame(&self) -> Option<VideoFrame> {
+        unsafe { (*self.shared).ready.lock().unwrap().take() }
+    }
+
+    /// Devolve um buffer já desenhado para o VLC reaproveitar
+    pub fn recycle(&self, data: Vec<u8>) {
+        let s = unsafe { &*self.shared };
+        let mut pool = s.pool.lock().unwrap();
+        if pool.len() < 4 {
+            pool.push(data);
+        }
+    }
+
+    pub fn ambient(&self) -> (Vec<u8>, u64) {
+        unsafe { (*self.shared).ambient.lock().unwrap().clone() }
+    }
+
+    /// O nome do arquivo indica HDR (ex.: "HDR", "2160p")
+    pub fn set_hdr_hint(&self, v: bool) {
+        unsafe { (*self.shared).hdr_hint.store(v, std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        let s = unsafe { &*self.shared };
+        match *s.layout.lock().unwrap() {
+            Some(l) => l.fourcc.is_10bit() && (s.hdr_hint.load(std::sync::atomic::Ordering::Relaxed) || l.height >= 2000),
+            None => false,
+        }
     }
 
     pub fn set_pause(&self, pause: bool) {

@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod config;
+mod gpu;
 mod icons;
 mod vlc;
 
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Key, Mesh,
+    self, pos2, vec2, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Id, Key, Mesh,
     Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 
@@ -250,14 +251,13 @@ struct App {
     opened: bool,
     opened_at: Instant,
 
-    tex: Option<TextureHandle>,
-    tex_serial: u64,
+    /// quadro ainda não enviado para a GPU + desenhista (vivem no thread de desenho)
+    gpu: Arc<std::sync::Mutex<GpuState>>,
     video_size: [usize; 2],
     amb: [Option<TextureHandle>; 2],
     amb_front: usize,
     amb_serial: u64,
     amb_changed: Instant,
-    pixel_buf: Vec<Color32>,
 
     time_ms: i64,
     length_ms: i64,
@@ -305,14 +305,12 @@ impl App {
             index: 0,
             opened: opening,
             opened_at: Instant::now(),
-            tex: None,
-            tex_serial: 0,
+            gpu: Arc::new(std::sync::Mutex::new(GpuState::default())),
             video_size: [0, 0],
             amb: [None, None],
             amb_front: 0,
             amb_serial: 0,
             amb_changed: Instant::now(),
-            pixel_buf: Vec::new(),
             time_ms: 0,
             length_ms: 0,
             state: State::Idle,
@@ -397,6 +395,10 @@ impl App {
         let Some(p) = &self.player else { return };
         p.set_volume(self.settings.volume);
         p.set_mute(self.settings.muted);
+        let name = format!("{} {}", entry.title, entry.target).to_lowercase();
+        let hdr_name = (name.contains("hdr") || name.contains("2160p") || name.contains("uhd") || name.contains("dolby vision") || name.contains(".dv."))
+            && !name.contains("sdr");
+        p.set_hdr_hint(hdr_name);
         match p.open(&entry.target, start) {
             Ok(()) => {
                 self.opened = true;
@@ -596,26 +598,25 @@ impl App {
 
     fn pull_frames(&mut self, ctx: &egui::Context) {
         let Some(p) = &self.player else { return };
-        let f = p.frame();
-        if f.serial != self.tex_serial && f.width > 0 {
-            self.tex_serial = f.serial;
-            let (w, h) = (f.width, f.height);
-            self.pixel_buf.clear();
-            self.pixel_buf.reserve(w * h);
-            for c in f.pixels.chunks_exact(4) {
-                self.pixel_buf.push(Color32::from_rgb(c[0], c[1], c[2]));
+        {
+            let mut g = self.gpu.lock().unwrap();
+            // buffers já desenhados voltam para o VLC
+            for b in g.used.drain(..) {
+                p.recycle(b);
             }
-            let img = egui::ColorImage::new([w, h], std::mem::take(&mut self.pixel_buf));
-            match &mut self.tex {
-                Some(t) if t.size() == [w, h] => t.set(img, TextureOptions::LINEAR),
-                _ => self.tex = Some(ctx.load_texture("video", img, TextureOptions::LINEAR)),
+            if let Some(f) = p.take_frame() {
+                self.video_size = [f.layout.width, f.layout.height];
+                if let Some(old) = g.pending.replace(f) {
+                    p.recycle(old.data);
+                }
+                self.first_frame_seen = true;
             }
-            self.video_size = [w, h];
-            self.first_frame_seen = true;
+            g.hdr = p.is_hdr();
         }
-        if f.ambient_serial != self.amb_serial {
-            self.amb_serial = f.ambient_serial;
-            let mut fl: Vec<[f32; 3]> = f.ambient.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
+        let (amb, serial) = p.ambient();
+        if serial != self.amb_serial && serial > 0 {
+            self.amb_serial = serial;
+            let mut fl: Vec<[f32; 3]> = amb.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
             blur_small(&mut fl, AMB_W, AMB_H, 2, 3);
             // realça um pouco a cor e escurece de leve, como uma luz refletida
             let px: Vec<Color32> = fl
@@ -774,6 +775,15 @@ impl App {
 }
 
 // ---------------- desenho ----------------
+
+#[derive(Default)]
+struct GpuState {
+    renderer: Option<gpu::VideoGl>,
+    pending: Option<vlc::VideoFrame>,
+    used: Vec<Vec<u8>>,
+    hdr: bool,
+    failed: bool,
+}
 
 fn fit(area: Rect, size: [usize; 2]) -> Rect {
     let aspect = if size[0] > 0 && size[1] > 0 { size[0] as f32 / size[1] as f32 } else { 16.0 / 9.0 };
@@ -937,12 +947,35 @@ impl App {
             }
         }
 
-        // ---- vídeo ----
-        if let (Some(tex), true) = (&self.tex, self.opened) {
-            let radius = if pad > 0.0 { 12 } else { 0 };
-            let shape = egui::epaint::RectShape::filled(vrect, CornerRadius::same(radius), Color32::WHITE)
-                .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
-            painter.add(Shape::Rect(shape));
+        // ---- vídeo (desenhado pela GPU) ----
+        if self.opened && self.first_frame_seen {
+            let radius = if pad > 0.0 { 12.0 } else { 0.0 };
+            let gpu = self.gpu.clone();
+            let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                let gl = painter.gl();
+                let mut g = gpu.lock().unwrap();
+                if g.renderer.is_none() && !g.failed {
+                    match gpu::VideoGl::new(gl) {
+                        Ok(r) => g.renderer = Some(r),
+                        Err(e) => {
+                            eprintln!("[lampiao] shader: {}", e);
+                            g.failed = true;
+                        }
+                    }
+                }
+                if let Some(f) = g.pending.take() {
+                    if let Some(r) = g.renderer.as_mut() {
+                        r.upload(gl, &f);
+                    }
+                    g.used.push(f.data);
+                }
+                let vp = info.viewport_in_pixels();
+                let ppp = info.pixels_per_point;
+                if let Some(r) = &g.renderer {
+                    r.draw(gl, [vp.width_px as f32, vp.height_px as f32], radius * ppp, g.hdr);
+                }
+            });
+            painter.add(egui::PaintCallback { rect: vrect, callback: Arc::new(cb) });
         }
 
         // ---- cliques no vídeo ----
