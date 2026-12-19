@@ -1,6 +1,7 @@
 pub mod media;
 pub mod mkv;
 pub mod qbt_host;
+mod assoc;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -529,6 +530,9 @@ pub fn run() {
             qbt_hide_now,
             qbt_set_managed,
             qbt_restore_window,
+            assoc::assoc_status,
+            assoc::assoc_register,
+            assoc::assoc_open_settings,
             find_defaults,
             set_close_to_tray,
             take_pending_args,

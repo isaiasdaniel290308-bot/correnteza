@@ -30,6 +30,11 @@
   async function submit() {
     if (!total) return;
     busy = true;
+    if (store.conn !== "ok" && !(await store.waitReady())) {
+      busy = false;
+      store.toast("O qBittorrent ainda não respondeu. Tente de novo em instantes.", "erro", 6000);
+      return;
+    }
     const opts = { category, savepath: savepath.trim(), paused, sequential, firstLast: sequential };
     try {
       const list = urls
@@ -102,7 +107,7 @@
   {#snippet footer()}
     <button class="btn ghost" onclick={() => (store.addOpen = null)}>Cancelar</button>
     <button class="btn primary" disabled={!total || busy} onclick={submit}>
-      {busy ? "Adicionando…" : total > 1 ? `Adicionar ${total}` : "Adicionar"}
+      {busy ? (store.conn === "ok" ? "Adicionando…" : "Esperando o qBittorrent…") : total > 1 ? `Adicionar ${total}` : "Adicionar"}
     </button>
   {/snippet}
 </Modal>

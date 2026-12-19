@@ -17,7 +17,29 @@
   function openArgs(args: string[]) {
     const magnets = args.filter((a) => a.startsWith("magnet:"));
     const files = args.filter((a) => a.toLowerCase().endsWith(".torrent"));
-    if (magnets.length || files.length) store.addOpen = { urls: magnets.join("\n"), files };
+    if (magnets.length || files.length) store.addFromOutside(magnets, files);
+  }
+
+  /** Uma vez: se links magnet/.torrent abrem em outro programa, oferece trocar */
+  async function offerDefault() {
+    try {
+      if (localStorage.getItem("correnteza.assocAsked")) return;
+      const { sys } = await import("./lib/api");
+      const st = await sys.assocStatus();
+      if (!st.supported || (st.magnet === "correnteza" && st.torrent === "correnteza")) return;
+      localStorage.setItem("correnteza.assocAsked", "1");
+      setTimeout(() => {
+        store.toast("Quer que links magnet e arquivos .torrent abram no Correnteza?", "info", 15000, {
+          label: "Sim",
+          run: () => {
+            store.view = "ajustes";
+            setTimeout(() => document.getElementById("abrir-torrents")?.scrollIntoView({ behavior: "smooth" }), 100);
+          },
+        });
+      }, 2500);
+    } catch {
+      /* sem problema */
+    }
   }
 
   onMount(() => {
@@ -30,6 +52,7 @@
         const { getCurrentWebview } = await import("@tauri-apps/api/webview");
         const { sys } = await import("./lib/api");
         openArgs(await sys.takePendingArgs());
+        offerDefault();
         unsub.push(await listen<string[]>("open-args", (e) => openArgs(e.payload)));
         unsub.push(
           await listen<string>("tray-action", (e) => {

@@ -12,6 +12,8 @@ export interface Settings {
   autoLaunch: boolean;
   /** o Correnteza abre o qBittorrent sem janela e fecha ele junto */
   hiddenQbt: boolean;
+  /** torrent aberto pelo navegador/Explorador entra direto, sem a janela de adicionar */
+  addDirect: boolean;
   player: string;
   autoOrganize: boolean;
   notifyDone: boolean;
@@ -30,6 +32,7 @@ const DEFAULTS: Settings = {
   qbtPath: "",
   autoLaunch: true,
   hiddenQbt: true,
+  addDirect: false,
   player: "",
   autoOrganize: true,
   notifyDone: true,
@@ -423,6 +426,42 @@ class Store {
     const alive = [...this.processed].filter((h) => this.torrents[h] || Object.keys(this.torrents).length === 0);
     this.processed = new Set(alive);
     localStorage.setItem("correnteza.organized", JSON.stringify(alive));
+  }
+
+  // ---------- torrents que chegam de fora (navegador, Explorador) ----------
+
+  /** Espera a conexão com o qBittorrent (até ~60s) */
+  async waitReady(): Promise<boolean> {
+    for (let i = 0; i < 120; i++) {
+      if (this.conn === "ok") return true;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    return this.conn === "ok";
+  }
+
+  async addFromOutside(urls: string[], files: string[]) {
+    if (!this.settings.addDirect) {
+      this.addOpen = { urls: urls.join("\n"), files };
+      return;
+    }
+    const n = urls.length + files.length;
+    const tid = this.toast(n > 1 ? `Adicionando ${n} torrents…` : "Adicionando torrent…", "info", 0);
+    if (!(await this.waitReady())) {
+      this.dismiss(tid);
+      this.addOpen = { urls: urls.join("\n"), files };
+      return;
+    }
+    try {
+      if (urls.length) await qbt.addUrls(urls, {});
+      if (files.length) await qbt.addFiles(files, {});
+      this.dismiss(tid);
+      this.toast(n > 1 ? `${n} torrents adicionados` : "Torrent adicionado", "ok", 3000);
+      this.view = "torrents";
+    } catch (e) {
+      this.dismiss(tid);
+      this.toast(`Não deu pra adicionar: ${(e as Error).message ?? e}`, "erro", 7000);
+      this.addOpen = { urls: urls.join("\n"), files };
+    }
   }
 
   // ---------- utilidades de UI ----------

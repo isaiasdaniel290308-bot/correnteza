@@ -11,6 +11,10 @@ Interface nova para o qBittorrent. O qBittorrent continua fazendo o download por
 
 O Correnteza usa o qBittorrent como motor, mas você não precisa abrir ele. Basta ter o qBittorrent instalado: o Correnteza liga a interface web dele sozinho, abre ele sem janela e sem ícone na bandeja, e fecha ele quando você sai pelo menu da bandeja (Sair). A configuração original fica guardada em `qBittorrent.ini.antes-do-correnteza`, ao lado do arquivo de configuração. Para voltar ao normal, desligue "Deixar o qBittorrent escondido" em Ajustes.
 
+## Abrir torrents pelo Correnteza
+
+Em **Ajustes → Abrir torrents pelo Correnteza**, o botão faz links magnet e arquivos .torrent abrirem no Correnteza, mesmo com ele fechado. Se outro programa já estava escolhido como padrão, o Windows pede uma confirmação: na tela de Aplicativos padrão, escolha o Correnteza. Dá para adicionar direto, sem a janela de adicionar.
+
 ## O que tem
 
 - **Lista organizada**: status agrupados em poucos estados legíveis, categorias com cor, tags, filtro por nome, ordenação clicando nos títulos das colunas, seleção com Ctrl/Shift e menu de botão direito.

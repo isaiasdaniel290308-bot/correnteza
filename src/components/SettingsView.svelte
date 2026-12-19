@@ -1,6 +1,6 @@
 <script lang="ts">
   import { store, setHiddenQbt } from "../lib/store.svelte";
-  import { qbt, isTauri } from "../lib/api";
+  import { qbt, isTauri, sys, type AssocStatus } from "../lib/api";
   import { categoryColor, KINDS } from "../lib/organize";
   import Icon from "./Icon.svelte";
 
@@ -11,6 +11,39 @@
   let paths = $state<Record<string, string>>({});
   let dlLimit = $state(Math.round((store.server.dl_rate_limit ?? 0) / 1024));
   let upLimit = $state(Math.round((store.server.up_rate_limit ?? 0) / 1024));
+
+  let assoc = $state<AssocStatus | null>(null);
+  let assocBusy = $state(false);
+  $effect(() => {
+    sys.assocStatus().then((a) => (assoc = a));
+  });
+
+  const isDefault = $derived(assoc?.magnet === "correnteza" && assoc?.torrent === "correnteza");
+
+  async function makeDefault() {
+    assocBusy = true;
+    try {
+      assoc = await sys.assocRegister();
+      if (assoc.magnet === "correnteza" && assoc.torrent === "correnteza") {
+        store.toast("Pronto: links magnet e arquivos .torrent abrem no Correnteza", "ok");
+      } else {
+        store.toast("Falta só confirmar no Windows: escolha o Correnteza na tela que abriu", "info", 9000);
+        await sys.assocOpenSettings();
+      }
+    } catch (e) {
+      store.toast(`Não deu: ${e}`, "erro", 7000);
+    } finally {
+      assocBusy = false;
+    }
+  }
+
+  const ownerText = (kind: "magnet" | "torrent") => {
+    if (!assoc) return "…";
+    const st = assoc[kind];
+    if (st === "correnteza") return "Correnteza";
+    const owner = kind === "magnet" ? assoc.magnetOwner : assoc.torrentOwner;
+    return st === "outro" ? owner || "outro programa" : "nenhum programa";
+  };
 
   const cats = $derived(Object.values(store.categories).sort((a, b) => a.name.localeCompare(b.name, "pt-BR")));
   const missingKinds = $derived(KINDS.filter((k) => !store.categories[k.id]));
@@ -129,6 +162,31 @@
         <input class="field tagin" placeholder="Nova tag e Enter" bind:value={newTag} onkeydown={(e) => e.key === "Enter" && addTag()} />
       </div>
     </section>
+
+    {#if isTauri}
+      <section id="abrir-torrents">
+        <h2>Abrir torrents pelo Correnteza</h2>
+        <p class="help">Clicar num link magnet no navegador ou num arquivo .torrent abre o Correnteza, mesmo se ele estiver fechado.</p>
+        <div class="assoc">
+          <div><span class="dot" class:on={assoc?.magnet === "correnteza"}></span>Links magnet: <b>{ownerText("magnet")}</b></div>
+          <div><span class="dot" class:on={assoc?.torrent === "correnteza"}></span>Arquivos .torrent: <b>{ownerText("torrent")}</b></div>
+        </div>
+        {#if !isDefault}
+          <div class="btns">
+            <button class="btn primary" onclick={makeDefault} disabled={assocBusy}>Abrir tudo no Correnteza</button>
+            <button class="btn ghost" onclick={() => sys.assocOpenSettings()}>Configurações do Windows</button>
+          </div>
+          <p class="help">Se outro programa já estava escolhido, o Windows pede para você confirmar: na tela que abrir, escolha o Correnteza para "MAGNET" e ".torrent".</p>
+        {/if}
+        <label class="row check">
+          <input type="checkbox" bind:checked={store.settings.addDirect} onchange={save} />
+          <div>
+            <div>Adicionar direto, sem perguntar</div>
+            <div class="help">O torrent começa a baixar na pasta padrão e já entra na organização automática. Desligado, aparece a janela de adicionar para escolher pasta e categoria.</div>
+          </div>
+        </label>
+      </section>
+    {/if}
 
     <section>
       <h2>Assistir enquanto baixa</h2>
@@ -363,6 +421,24 @@
   }
   .grid2 .wide {
     grid-column: 1 / -1;
+  }
+  .assoc {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    color: var(--dim);
+  }
+  .assoc b {
+    color: var(--text);
+    font-weight: 500;
+  }
+  .assoc .dot {
+    display: inline-block;
+    margin-right: 8px;
+    background: var(--faint);
+  }
+  .assoc .dot.on {
+    background: var(--ok);
   }
   .seg {
     display: flex;

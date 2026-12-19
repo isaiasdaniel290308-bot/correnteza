@@ -314,6 +314,14 @@ export const qbt = {
   },
 };
 
+export interface AssocStatus {
+  magnet: "correnteza" | "outro" | "nenhum";
+  torrent: "correnteza" | "outro" | "nenhum";
+  magnetOwner: string;
+  torrentOwner: string;
+  supported: boolean;
+}
+
 export interface AddOptions {
   savepath?: string;
   category?: string;
@@ -347,6 +355,10 @@ export const sys = {
   qbtHideNow: () => (isTauri ? invoke<number>("qbt_hide_now") : Promise.resolve(0)),
   qbtSetManaged: (value: boolean) => (isTauri ? invoke("qbt_set_managed", { value }) : Promise.resolve()),
   qbtRestoreWindow: (exe: string) => invoke("qbt_restore_window", { exe }),
+  assocStatus: () =>
+    isTauri ? invoke<AssocStatus>("assoc_status") : Promise.resolve({ magnet: "nenhum", torrent: "nenhum", magnetOwner: "", torrentOwner: "", supported: false } as AssocStatus),
+  assocRegister: () => invoke<AssocStatus>("assoc_register"),
+  assocOpenSettings: () => invoke("assoc_open_settings"),
   launchQbt: (path: string) => invoke("launch_qbittorrent", { path }),
   resolveFile: (dirs: string[], rel: string) =>
     isTauri ? invoke<string | null>("resolve_file", { dirs, rel }) : Promise.resolve(null),
