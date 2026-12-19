@@ -72,6 +72,11 @@ jobs:
           Copy-Item -Recurse "$src/plugins" dist-lampiao/vlc/plugins
           # partes do VLC que o Lampião não usa (interface Qt, scripts, skins)
           Remove-Item -Recurse -Force dist-lampiao/vlc/plugins/gui, dist-lampiao/vlc/plugins/lua -ErrorAction SilentlyContinue
+          # índice dos plugins: sem ele o VLC varre centenas de DLLs a cada vez que abre
+          if (Test-Path "$src/vlc-cache-gen.exe") {
+            & "$src/vlc-cache-gen.exe" (Resolve-Path dist-lampiao/vlc/plugins)
+          }
+          if (-not (Test-Path dist-lampiao/vlc/plugins/plugins.dat)) { throw "plugins.dat não foi gerado" }
           $ver = (Select-String -Path lampiao/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           "LAMPIAO_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
 

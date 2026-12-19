@@ -117,9 +117,17 @@ fn folder_playlist(file: &Path) -> (Vec<Entry>, usize) {
     (files.iter().map(|p| Entry::local(p)).collect(), idx)
 }
 
+/// Caminho absoluto sem o prefixo \\?\ que o Windows às vezes põe
+/// (o VLC não abre bem caminhos nesse formato)
+fn clean_path(p: &str) -> PathBuf {
+    let p = p.trim().trim_matches('"');
+    let p = p.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{}", r)).unwrap_or_else(|| p.strip_prefix(r"\\?\").unwrap_or(p).to_string());
+    let pb = PathBuf::from(p);
+    std::path::absolute(&pb).unwrap_or(pb)
+}
+
 /// lampiao <arquivo|url> [--title T] [--key K] [<url2> --title T2 ...] [--index N] [--start SEG]
-fn parse_args() -> (Vec<Entry>, usize, i64) {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn parse_args(args: Vec<String>) -> (Vec<Entry>, usize, i64) {
     let mut entries: Vec<Entry> = Vec::new();
     let mut index = 0usize;
     let mut start = -1i64;
@@ -157,7 +165,7 @@ fn parse_args() -> (Vec<Entry>, usize, i64) {
                         key: a.clone(),
                     });
                 } else {
-                    entries.push(Entry::local(Path::new(a)));
+                    entries.push(Entry::local(&clean_path(a)));
                 }
             }
         }
@@ -165,8 +173,7 @@ fn parse_args() -> (Vec<Entry>, usize, i64) {
     }
     // um único arquivo local: a pasta inteira vira lista
     if entries.len() == 1 && !entries[0].target.contains("://") {
-        let p = PathBuf::from(&entries[0].target);
-        let p = p.canonicalize().unwrap_or(p);
+        let p = clean_path(&entries[0].target);
         let (list, idx) = folder_playlist(&p);
         return (list, idx, start);
     }
@@ -231,6 +238,11 @@ enum Menu {
 
 struct App {
     player: Option<Player>,
+    player_rx: Option<std::sync::mpsc::Receiver<Result<Player, String>>>,
+    /// arquivo pedido antes do VLC terminar de iniciar
+    pending: Option<(Vec<Entry>, usize, i64)>,
+    /// arquivos que chegaram de outra janela (abertos pelo Explorador)
+    incoming: std::sync::mpsc::Receiver<Vec<String>>,
     error: Option<String>,
     settings: Settings,
     list: Vec<Entry>,
@@ -268,22 +280,30 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> App {
+    fn new(cc: &eframe::CreationContext<'_>, incoming: std::sync::mpsc::Receiver<Vec<String>>) -> App {
         setup_style(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
-        let (player, error) = match Player::new(move || ctx.request_repaint()) {
-            Ok(p) => (Some(p), None),
-            Err(e) => (None, Some(e)),
-        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let c2 = ctx.clone();
+            let r = Player::new(move || c2.request_repaint());
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
         let settings = Settings::load();
-        let (list, index, start) = parse_args();
-        let mut app = App {
-            player,
-            error,
+        let (list, index, start) = parse_args(std::env::args().skip(1).collect());
+        let pending = if list.is_empty() { None } else { Some((list, index, start)) };
+        let opening = pending.is_some();
+        App {
+            player: None,
+            player_rx: Some(rx),
+            pending,
+            incoming,
+            error: None,
             settings,
-            list,
-            index,
-            opened: false,
+            list: Vec::new(),
+            index: 0,
+            opened: opening,
             opened_at: Instant::now(),
             tex: None,
             tex_serial: 0,
@@ -311,16 +331,44 @@ impl App {
             last_title: String::new(),
             first_frame_seen: false,
             logo: None,
-        };
-        if !app.list.is_empty() {
-            let i = app.index.min(app.list.len() - 1);
-            app.play_index(i, start);
         }
-        app
+    }
+
+    /// VLC pronto? Abre o que estava esperando. Chegou arquivo de outra janela? Abre aqui.
+    fn pump(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.player_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.player_rx = None;
+                match r {
+                    Ok(p) => self.player = Some(p),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.opened = false;
+                    }
+                }
+            }
+        }
+        while let Ok(args) = self.incoming.try_recv() {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            let (list, index, start) = parse_args(args);
+            if !list.is_empty() {
+                self.pending = Some((list, index, start));
+                self.opened = true;
+            }
+        }
+        if self.player.is_some() {
+            if let Some((list, index, start)) = self.pending.take() {
+                self.opened = false;
+                self.list = list;
+                let i = index.min(self.list.len() - 1);
+                self.play_index(i, start);
+            }
+        }
     }
 
     fn current(&self) -> Option<&Entry> {
-        if self.opened {
+        if self.opened && self.pending.is_none() {
             self.list.get(self.index)
         } else {
             None
@@ -391,8 +439,15 @@ impl App {
             self.show_osd("Esse arquivo não é um vídeo".into());
             return;
         }
+        if self.player.is_none() {
+            let args = media.iter().map(|p| p.to_string_lossy().to_string()).collect();
+            let (list, index, start) = parse_args(args);
+            self.pending = Some((list, index, start));
+            self.opened = true;
+            return;
+        }
         if media.len() == 1 {
-            let (list, idx) = folder_playlist(&media[0]);
+            let (list, idx) = folder_playlist(&clean_path(&media[0].to_string_lossy()));
             self.list = list;
             self.play_index(idx, -1);
         } else {
@@ -586,7 +641,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         let Some(p) = &self.player else { return };
-        if !self.opened {
+        if !self.opened || self.pending.is_some() {
             return;
         }
         self.state = p.state();
@@ -824,6 +879,7 @@ fn with_alpha(c: Color32, a: f32) -> Color32 {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump(ctx);
         self.pull_frames(ctx);
         self.poll(ctx);
         self.keys(ctx);
@@ -1360,7 +1416,44 @@ fn setup_style(ctx: &egui::Context) {
     ctx.set_visuals(v);
 }
 
+const INSTANCE_PORT: u16 = 47_652;
+
+/// Se já existe um Lampião aberto, manda os arquivos para ele e devolve true.
+fn forward_to_running(args: &[String]) -> bool {
+    use std::io::Write;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], INSTANCE_PORT));
+    match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+        Ok(mut s) => {
+            let msg = format!("LAMPIAO1\n{}\n", args.join("\u{1f}"));
+            s.write_all(msg.as_bytes()).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+fn listen_for_others(tx: std::sync::mpsc::Sender<Vec<String>>) {
+    use std::io::{BufRead, BufReader};
+    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) else { return };
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut r = BufReader::new(stream);
+            let mut head = String::new();
+            let mut body = String::new();
+            if r.read_line(&mut head).is_ok() && head.trim() == "LAMPIAO1" && r.read_line(&mut body).is_ok() {
+                let args: Vec<String> = body.trim_end_matches('\n').split('\u{1f}').filter(|s| !s.is_empty()).map(String::from).collect();
+                let _ = tx.send(args);
+            }
+        }
+    });
+}
+
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|a| a == "--nova-janela") && forward_to_running(&args) {
+        return Ok(());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    listen_for_others(tx);
     let icon = {
         let bytes = include_bytes!("../assets/icon-64.rgba");
         egui::IconData { rgba: bytes.to_vec(), width: 64, height: 64 }
@@ -1375,5 +1468,5 @@ fn main() -> eframe::Result {
         vsync: true,
         ..Default::default()
     };
-    eframe::run_native("Lampião", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Lampião", options, Box::new(move |cc| Ok(Box::new(App::new(cc, rx)))))
 }
