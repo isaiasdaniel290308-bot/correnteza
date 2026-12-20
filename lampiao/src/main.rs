@@ -4,10 +4,12 @@
 mod config;
 mod gpu;
 mod icons;
+mod native;
 mod vlc;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -238,8 +240,18 @@ enum Menu {
 }
 
 struct App {
-    player: Option<Player>,
+    player: Option<Arc<Player>>,
     player_rx: Option<std::sync::mpsc::Receiver<Result<Player, String>>>,
+    /// janela filha onde o VLC desenha (modo direto). None = modo compatível
+    native: Option<native::VideoWindow>,
+    /// miniatura para o ambient light no modo direto (rgba AMB_W x AMB_H, número da foto)
+    snap: Arc<Mutex<(Vec<u8>, u64)>>,
+    snap_on: Arc<AtomicBool>,
+    /// áreas do app desenhadas por cima do vídeo neste quadro
+    chrome: Vec<Rect>,
+    /// clique sentido direto no mouse (quando o vídeo engole o clique)
+    raw_down: bool,
+    raw_last_click: Option<Instant>,
     /// arquivo pedido antes do VLC terminar de iniciar
     pending: Option<(Vec<Entry>, usize, i64)>,
     /// arquivos que chegaram de outra janela (abertos pelo Explorador)
@@ -283,20 +295,49 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, incoming: std::sync::mpsc::Receiver<Vec<String>>) -> App {
         setup_style(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
+        let settings = Settings::load();
+        // modo direto: o VLC desenha numa janela filha, como no VLC normal (fluido e com as cores certas)
+        let native = if settings.video_mode == "compativel" || std::env::var_os("LAMPIAO_COMPAT").is_some() {
+            None
+        } else {
+            use raw_window_handle::HasWindowHandle;
+            match cc.window_handle() {
+                Ok(h) => match native::VideoWindow::new(h.as_raw()) {
+                    Ok(mut w) => {
+                        w.show(false);
+                        Some(w)
+                    }
+                    Err(e) => {
+                        eprintln!("[lampiao] janela do vídeo: {}", e);
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[lampiao] sem handle da janela: {}", e);
+                    None
+                }
+            }
+        };
+        let window_id = native.as_ref().map(|w| w.handle());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let c2 = ctx.clone();
-            let r = Player::new(move || c2.request_repaint());
+            let r = Player::new(window_id, move || c2.request_repaint());
             let _ = tx.send(r);
             ctx.request_repaint();
         });
-        let settings = Settings::load();
         let (list, index, start) = parse_args(std::env::args().skip(1).collect());
         let pending = if list.is_empty() { None } else { Some((list, index, start)) };
         let opening = pending.is_some();
         App {
             player: None,
             player_rx: Some(rx),
+            native,
+            snap: Arc::new(Mutex::new((Vec::new(), 0))),
+            snap_on: Arc::new(AtomicBool::new(false)),
+            chrome: Vec::new(),
+            raw_down: false,
+            raw_last_click: None,
             pending,
             incoming,
             error: None,
@@ -338,7 +379,13 @@ impl App {
             if let Ok(r) = rx.try_recv() {
                 self.player_rx = None;
                 match r {
-                    Ok(p) => self.player = Some(p),
+                    Ok(p) => {
+                        let p = Arc::new(p);
+                        if self.native.is_some() {
+                            spawn_snapshots(Arc::downgrade(&p), self.snap.clone(), self.snap_on.clone(), ctx.clone());
+                        }
+                        self.player = Some(p);
+                    }
                     Err(e) => {
                         self.error = Some(e);
                         self.opened = false;
@@ -597,8 +644,20 @@ impl App {
     // ---------------- quadros ----------------
 
     fn pull_frames(&mut self, ctx: &egui::Context) {
-        let Some(p) = &self.player else { return };
-        {
+        let Some(p) = self.player.clone() else { return };
+        let (amb, serial) = if self.native.is_some() {
+            if self.opened && self.pending.is_none() {
+                if let Some((w, h)) = p.video_size() {
+                    self.video_size = [w as usize, h as usize];
+                    if matches!(p.state(), State::Playing | State::Paused) {
+                        self.first_frame_seen = true;
+                    }
+                }
+            }
+            let on = self.first_frame_seen && self.settings.ambient > 0.0 && self.state == State::Playing;
+            self.snap_on.store(on, Ordering::Relaxed);
+            self.snap.lock().unwrap().clone()
+        } else {
             let mut g = self.gpu.lock().unwrap();
             // buffers já desenhados voltam para o VLC
             for b in g.used.drain(..) {
@@ -612,9 +671,10 @@ impl App {
                 self.first_frame_seen = true;
             }
             g.hdr = p.is_hdr();
-        }
-        let (amb, serial) = p.ambient();
-        if serial != self.amb_serial && serial > 0 {
+            drop(g);
+            p.ambient()
+        };
+        if serial != self.amb_serial && serial > 0 && amb.len() == AMB_W * AMB_H * 4 {
             self.amb_serial = serial;
             let mut fl: Vec<[f32; 3]> = amb.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
             blur_small(&mut fl, AMB_W, AMB_H, 2, 3);
@@ -947,9 +1007,30 @@ impl App {
             }
         }
 
+        self.chrome.clear();
+        let radius = if pad > 0.0 { 12.0 } else { 0.0 };
+        let chrome_alpha = ctx.animate_value_with_time(Id::new("chrome"), if idle { 0.0 } else { 1.0 }, 0.22);
+        let native_on = self.native.is_some() && self.opened && self.first_frame_seen && self.state != State::Error;
+        if native_on && chrome_alpha > 0.01 {
+            // no modo direto os controles ficam numa faixa sólida por cima do vídeo
+            let top = Rect::from_min_max(full.min, pos2(full.right(), full.top() + 58.0)).intersect(vrect);
+            let bottom = Rect::from_min_max(pos2(full.left(), full.bottom() - 88.0), full.max).intersect(vrect);
+            for r in [top, bottom] {
+                if r.is_positive() {
+                    let rr = if pad > 0.0 { radius } else { 0.0 };
+                    let cr = if r.top() <= vrect.top() + 0.5 {
+                        egui::CornerRadius { nw: rr as u8, ne: rr as u8, sw: 0, se: 0 }
+                    } else {
+                        egui::CornerRadius { nw: 0, ne: 0, sw: rr as u8, se: rr as u8 }
+                    };
+                    painter.rect_filled(r, cr, Color32::from_rgb(12, 12, 14));
+                    self.chrome.push(r);
+                }
+            }
+        }
+
         // ---- vídeo (desenhado pela GPU) ----
-        if self.opened && self.first_frame_seen {
-            let radius = if pad > 0.0 { 12.0 } else { 0.0 };
+        if self.native.is_none() && self.opened && self.first_frame_seen {
             let gpu = self.gpu.clone();
             let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl();
@@ -980,10 +1061,11 @@ impl App {
 
         // ---- cliques no vídeo ----
         let resp = ui.interact(full, Id::new("stage"), Sense::click());
-        if resp.double_clicked() {
+        let (raw_click, raw_double) = self.raw_clicks(ctx, vrect, native_on);
+        if resp.double_clicked() || raw_double {
             self.pending_click = None;
             self.toggle_fullscreen(ctx);
-        } else if resp.clicked() {
+        } else if resp.clicked() || raw_click {
             if self.menu.is_some() {
                 self.menu = None;
             } else if self.opened {
@@ -1028,8 +1110,7 @@ impl App {
         }
 
         // ---- barras ----
-        let alpha = if idle { 0.0 } else { 1.0 };
-        let alpha = ctx.animate_value_with_time(Id::new("chrome"), alpha, 0.22);
+        let alpha = chrome_alpha;
         if alpha > 0.01 && self.opened {
             self.draw_top(ui, full, alpha);
             self.draw_controls(ui, ctx, full, alpha);
@@ -1038,6 +1119,60 @@ impl App {
         self.draw_osd(&painter, full, ctx);
         self.draw_end_card(ui, full);
         self.draw_menu(ctx, full);
+
+        // ---- janela do vídeo (modo direto) ----
+        if let Some(nw) = self.native.as_mut() {
+            nw.show(native_on);
+            if native_on {
+                let ppp = ctx.pixels_per_point();
+                let px = |v: f32| (v * ppp).round() as i32;
+                let (x0, y0) = (px(vrect.left()), px(vrect.top()));
+                let (x1, y1) = (px(vrect.right()), px(vrect.bottom()));
+                let holes: Vec<(i32, i32, i32, i32)> = self
+                    .chrome
+                    .iter()
+                    .map(|r| r.intersect(vrect))
+                    .filter(|r| r.is_positive())
+                    .map(|r| (px(r.left()) - x0, px(r.top()) - y0, px(r.width()).max(1), px(r.height()).max(1)))
+                    .collect();
+                nw.place(x0, y0, x1 - x0, y1 - y0, px(radius), &holes);
+            }
+        }
+    }
+
+    /// No Windows o clique em cima do vídeo pode não chegar ao app: lê o mouse direto
+    fn raw_clicks(&mut self, ctx: &egui::Context, vrect: Rect, native_on: bool) -> (bool, bool) {
+        if !native_on {
+            return (false, false);
+        }
+        let (Some(down), Some((cx, cy))) = (native::left_down(), native::cursor_pos()) else { return (false, false) };
+        let ppp = ctx.pixels_per_point();
+        let (inner, focused, egui_has) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().focused.unwrap_or(true), i.pointer.hover_pos().is_some()));
+        let Some(inner) = inner else { return (false, false) };
+        let local = pos2(cx as f32 / ppp - inner.left(), cy as f32 / ppp - inner.top());
+        let over = vrect.contains(local) && !self.chrome.iter().any(|r| r.contains(local));
+        let was = self.raw_down;
+        self.raw_down = down;
+        if over && focused {
+            // mostra os controles quando o mouse mexe em cima do vídeo
+            if ctx.data(|d| d.get_temp::<(i32, i32)>(Id::new("rawcur"))) != Some((cx, cy)) {
+                ctx.data_mut(|d| d.insert_temp(Id::new("rawcur"), (cx, cy)));
+                self.last_activity = Instant::now();
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        // o egui já está recebendo o mouse: deixa com ele
+        if egui_has || !over || !focused || self.menu.is_some() {
+            return (false, false);
+        }
+        if was && !down {
+            let now = Instant::now();
+            let double = self.raw_last_click.is_some_and(|t| t.elapsed() < Duration::from_millis(350));
+            self.raw_last_click = if double { None } else { Some(now) };
+            self.last_activity = now;
+            return (!double, double);
+        }
+        (false, false)
     }
 
     fn draw_empty(&mut self, ui: &mut egui::Ui, full: Rect) {
@@ -1256,6 +1391,7 @@ impl App {
         let a = if age > life - 0.3 { (life - age) / 0.3 } else { 1.0 };
         let galley = p.layout_no_wrap(text.clone(), FontId::proportional(14.0), TEXT);
         let r = Rect::from_center_size(pos2(full.center().x, full.top() + 86.0), galley.size() + vec2(24.0, 14.0));
+        self.chrome.push(r);
         p.rect_filled(r, 8.0, Color32::from_rgba_unmultiplied(20, 20, 23, (215.0 * a) as u8));
         p.galley(r.min + vec2(12.0, 7.0), galley, with_alpha(TEXT, a));
         ctx.request_repaint_after(Duration::from_millis(33));
@@ -1266,6 +1402,7 @@ impl App {
         let Some(next) = self.list.get(self.index + 1).cloned() else { return };
         let left = 6.0 - at.elapsed().as_secs_f32();
         let card = Rect::from_min_size(pos2(full.right() - 380.0, full.bottom() - 260.0), vec2(350.0, 128.0));
+        self.chrome.push(card);
         let p = ui.painter();
         p.rect_filled(card, 12.0, Color32::from_rgba_unmultiplied(26, 27, 31, 240));
         p.rect_stroke(card, 12.0, Stroke::new(1.0_f32, Color32::from_rgb(48, 50, 56)), egui::StrokeKind::Inside);
@@ -1351,12 +1488,23 @@ impl App {
                 ("Velocidade", v)
             }
             Menu::Ambient => {
-                let v = [(0.0_f32, "Desligado"), (0.45, "Suave"), (0.75, "Médio"), (1.0, "Forte")]
+                let mut v: Vec<(String, bool, Box<dyn FnOnce(&mut App)>)> = [(0.0_f32, "Desligado"), (0.45, "Suave"), (0.75, "Médio"), (1.0, "Forte")]
                     .into_iter()
                     .map(|(l, name)| {
                         (name.to_string(), (self.settings.ambient - l).abs() < 0.05, Box::new(move |a: &mut App| a.set_ambient(l)) as Box<dyn FnOnce(&mut App)>)
                     })
                     .collect();
+                let compat = self.settings.video_mode == "compativel";
+                for (mode, name) in [("janela", "Vídeo direto (recomendado)"), ("compativel", "Vídeo modo compatível")] {
+                    let on = (mode == "compativel") == compat;
+                    v.push((name.to_string(), on, Box::new(move |a: &mut App| {
+                        if a.settings.video_mode != mode {
+                            a.settings.video_mode = mode.into();
+                            a.settings.save();
+                            a.show_osd("Vale na próxima vez que abrir o Lampião".into());
+                        }
+                    }) as Box<dyn FnOnce(&mut App)>));
+                }
                 ("Ambient light", v)
             }
             Menu::List => {
@@ -1377,6 +1525,7 @@ impl App {
         let height = 40.0 + shown as f32 * row_h + 8.0;
         let rect = Rect::from_min_size(pos2(anchor.x - width, anchor.y - height), vec2(width, height));
 
+        self.chrome.push(rect);
         egui::Area::new(Id::new("menu"))
             .fixed_pos(rect.min)
             .order(egui::Order::Foreground)
@@ -1419,6 +1568,63 @@ impl App {
             self.menu = None;
         }
     }
+}
+
+/// Modo direto: tira uma miniatura do vídeo algumas vezes por segundo para o ambient light
+fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<(Vec<u8>, u64)>>, on: Arc<AtomicBool>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let path = std::env::temp_dir().join(format!("lampiao-amb-{}.png", std::process::id()));
+        let mut serial = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_millis(220));
+            let Some(p) = player.upgrade() else { break };
+            if !on.load(Ordering::Relaxed) {
+                continue;
+            }
+            let _ = std::fs::remove_file(&path);
+            if !p.snapshot(&path, 96) {
+                continue;
+            }
+            drop(p);
+            // o VLC grava o arquivo um instante depois
+            let mut bytes = None;
+            for _ in 0..15 {
+                if let Ok(b) = std::fs::read(&path) {
+                    if b.len() > 64 && b.ends_with(&[0xAE, 0x42, 0x60, 0x82]) {
+                        bytes = Some(b);
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let Some(bytes) = bytes else { continue };
+            if let Some(px) = decode_small_png(&bytes) {
+                serial += 1;
+                *out.lock().unwrap() = (px, serial);
+                ctx.request_repaint();
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    });
+}
+
+fn decode_small_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut r = dec.read_info().ok()?;
+    let mut buf = vec![0; r.output_buffer_size()];
+    let info = r.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    let bpp = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        _ => return None,
+    };
+    let mut rgba = vec![255u8; w * h * 4];
+    for i in 0..w * h {
+        rgba[i * 4..i * 4 + 3].copy_from_slice(&buf[i * bpp..i * bpp + 3]);
+    }
+    Some(vlc::downscale_rgba(&rgba, w, h, w * 4))
 }
 
 fn spinner(p: &egui::Painter, c: Pos2, t: f32) {

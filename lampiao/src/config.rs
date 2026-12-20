@@ -13,6 +13,8 @@ pub struct Settings {
     /// 0 = desligado, 0.45 suave, 0.75 médio, 1.0 forte
     pub ambient: f32,
     pub auto_next: bool,
+    /// "janela" = o VLC desenha direto (fluido, como o VLC); "compativel" = o app desenha os quadros
+    pub video_mode: String,
     pub positions: HashMap<String, i64>,
     /// ordem de chegada das posições, para esquecer as mais antigas
     pub order: Vec<String>,
@@ -25,6 +27,7 @@ impl Default for Settings {
             muted: false,
             ambient: 0.75,
             auto_next: true,
+            video_mode: "janela".into(),
             positions: HashMap::new(),
             order: Vec::new(),
         }

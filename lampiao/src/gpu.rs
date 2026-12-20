@@ -67,6 +67,14 @@ vec3 tonemap(vec3 nits) {
 void main() {
     float y;
     vec2 uv;
+    if (u_layout == 2) {
+        vec3 c = texture(t0, v_uv).rgb;
+        vec2 px2 = v_uv * u_size;
+        vec2 q2 = abs(px2 - u_size * 0.5) - (u_size * 0.5 - vec2(u_radius));
+        float a2 = clamp(0.5 - (length(max(q2, 0.0)) - u_radius), 0.0, 1.0) * u_fade;
+        frag = vec4(c * a2, a2);
+        return;
+    }
     if (u_layout == 0) {
         y = texture(t0, v_uv).r * u_scale;
         uv = texture(t1, v_uv).rg * u_scale;
@@ -155,8 +163,9 @@ impl VideoGl {
             for i in 0..f.layout.planes {
                 let (w, h) = (f.layout.plane_w[i] as i32, f.layout.plane_h[i] as i32);
                 let bpp = f.layout.bytes_per_sample;
-                let comps = if f.layout.semi_planar && i == 1 { 2 } else { 1 };
+                let comps = if f.layout.fourcc == Fourcc::Rgba { 4 } else if f.layout.semi_planar && i == 1 { 2 } else { 1 };
                 let (internal, format, ty) = match (comps, bpp) {
+                    (4, _) => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
                     (1, 1) => (glow::R8, glow::RED, glow::UNSIGNED_BYTE),
                     (2, 1) => (glow::RG8, glow::RG, glow::UNSIGNED_BYTE),
                     (1, _) => (glow::R16, glow::RED, glow::UNSIGNED_SHORT),
@@ -219,8 +228,12 @@ impl VideoGl {
                 gl.uniform_1_i32(loc.as_ref(), i as i32);
             }
             let u = |n: &str| gl.get_uniform_location(self.program, n);
-            let planar = matches!(fourcc, Fourcc::I420 | Fourcc::I0AL);
-            gl.uniform_1_i32(u("u_layout").as_ref(), planar as i32);
+            let layout = match fourcc {
+                Fourcc::Rgba => 2,
+                Fourcc::I420 | Fourcc::I0AL => 1,
+                _ => 0,
+            };
+            gl.uniform_1_i32(u("u_layout").as_ref(), layout);
             let scale = if fourcc == Fourcc::I0AL { 65535.0 / 1023.0 } else { 1.0 };
             gl.uniform_1_f32(u("u_scale").as_ref(), scale);
             gl.uniform_1_f32(u("u_ybits").as_ref(), if fourcc.is_10bit() { 10.0 } else { 8.0 });

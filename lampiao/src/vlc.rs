@@ -62,6 +62,12 @@ struct Api {
     set_callbacks: unsafe extern "C" fn(*mut Mp, Option<LockCb>, Option<UnlockCb>, Option<DisplayCb>, *mut c_void),
     set_format_callbacks: unsafe extern "C" fn(*mut Mp, Option<FormatCb>, Option<CleanupCb>),
     errmsg: unsafe extern "C" fn() -> *const c_char,
+    set_hwnd: Option<unsafe extern "C" fn(*mut Mp, *mut c_void)>,
+    set_xwindow: Option<unsafe extern "C" fn(*mut Mp, u32)>,
+    set_key_input: unsafe extern "C" fn(*mut Mp, c_uint),
+    set_mouse_input: unsafe extern "C" fn(*mut Mp, c_uint),
+    take_snapshot: unsafe extern "C" fn(*mut Mp, c_uint, *const c_char, c_uint, c_uint) -> c_int,
+    video_get_size: unsafe extern "C" fn(*mut Mp, c_uint, *mut c_uint, *mut c_uint) -> c_int,
 }
 
 macro_rules! sym {
@@ -138,6 +144,12 @@ impl Api {
                         set_callbacks: sym!(lib, "libvlc_video_set_callbacks"),
                         set_format_callbacks: sym!(lib, "libvlc_video_set_format_callbacks"),
                         errmsg: sym!(lib, "libvlc_errmsg"),
+                        set_hwnd: lib.get(b"libvlc_media_player_set_hwnd\0").ok().map(|f| *f),
+                        set_xwindow: lib.get(b"libvlc_media_player_set_xwindow\0").ok().map(|f| *f),
+                        set_key_input: sym!(lib, "libvlc_video_set_key_input"),
+                        set_mouse_input: sym!(lib, "libvlc_video_set_mouse_input"),
+                        take_snapshot: sym!(lib, "libvlc_video_take_snapshot"),
+                        video_get_size: sym!(lib, "libvlc_video_get_size"),
                         _lib: lib,
                     });
                 },
@@ -158,6 +170,7 @@ pub const AMB_H: usize = 18;
 /// decodificador produz, para ele não converter nada no processador.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fourcc {
+    Rgba,
     Nv12,
     P010,
     I420,
@@ -167,6 +180,7 @@ pub enum Fourcc {
 impl Fourcc {
     fn code(self) -> &'static [u8; 4] {
         match self {
+            Fourcc::Rgba => b"RGBA",
             Fourcc::Nv12 => b"NV12",
             Fourcc::P010 => b"P010",
             Fourcc::I420 => b"I420",
@@ -228,6 +242,12 @@ impl Layout {
             total: 0,
         };
         match fourcc {
+            Fourcc::Rgba => {
+                l.planes = 1;
+                l.pitch = [align(w * 4), 0, 0];
+                l.plane_w = [w, 0, 0];
+                l.plane_h = [h, 0, 0];
+            }
             Fourcc::Nv12 | Fourcc::P010 => {
                 l.planes = 2;
                 l.semi_planar = true;
@@ -279,13 +299,33 @@ unsafe extern "C" fn cb_format(
     lines: *mut c_uint,
 ) -> c_uint {
     let shared = &*(*opaque as *const Shared);
-    let (w, h) = (*width as usize, *height as usize);
+    let (mut w, mut h) = (*width as usize, *height as usize);
     if w == 0 || h == 0 {
         return 0;
     }
+    if w > 1920 {
+        h = (h * 1920 / w) & !1;
+        w = 1920;
+        *width = w as c_uint;
+        *height = h as c_uint;
+    }
     let mut src = [0u8; 4];
     std::ptr::copy_nonoverlapping(chroma as *const u8, src.as_mut_ptr(), 4);
-    let fourcc = Fourcc::choose(&src);
+    let mut fourcc = Fourcc::Rgba;
+    let _ = Fourcc::choose(&src);
+    // para testes: LAMPIAO_FOURCC=NV12|P010|I420|I0AL força o formato pedido ao VLC
+    if let Ok(f) = std::env::var("LAMPIAO_FOURCC") {
+        fourcc = match f.as_str() {
+            "NV12" => Fourcc::Nv12,
+            "P010" => Fourcc::P010,
+            "I420" => Fourcc::I420,
+            "I0AL" => Fourcc::I0AL,
+            _ => fourcc,
+        };
+    }
+    if std::env::var_os("LAMPIAO_DEBUG").is_some() {
+        eprintln!("[lampiao] decodificador entrega {:?}, pedido {:?}, {}x{}", String::from_utf8_lossy(&src), fourcc, w, h);
+    }
     let l = Layout::new(fourcc, w, h);
     std::ptr::copy_nonoverlapping(fourcc.code().as_ptr() as *const c_char, chroma, 4);
     for i in 0..l.planes {
@@ -355,6 +395,9 @@ unsafe extern "C" fn cb_display(opaque: *mut c_void, pic: *mut c_void) {
 
 /// Reduz o quadro YUV para AMB_W x AMB_H em RGB (para o brilho em volta)
 fn downscale_yuv(buf: &[u8], l: &Layout, hdr: bool) -> Vec<u8> {
+    if l.fourcc == Fourcc::Rgba {
+        return downscale_rgba(&buf[..l.pitch[0] * l.height], l.width, l.height, l.pitch[0]);
+    }
     let bps = l.bytes_per_sample;
     let sample = |plane: usize, x: usize, y: usize, comp: usize| -> f32 {
         let comps = if l.semi_planar && plane == 1 { 2 } else { 1 };
@@ -416,6 +459,45 @@ fn downscale_yuv(buf: &[u8], l: &Layout, hdr: bool) -> Vec<u8> {
     out
 }
 
+/// Média de blocos de uma imagem RGB(A): reduz para AMB_W x AMB_H
+pub fn downscale_rgba(src: &[u8], w: usize, h: usize, pitch: usize) -> Vec<u8> {
+    let bpp = if w > 0 && pitch >= w * 4 { 4 } else { 3 };
+    let mut out = vec![0u8; AMB_W * AMB_H * 4];
+    for by in 0..AMB_H {
+        let y0 = by * h / AMB_H;
+        let y1 = ((by + 1) * h / AMB_H).max(y0 + 1).min(h);
+        for bx in 0..AMB_W {
+            let x0 = bx * w / AMB_W;
+            let x1 = ((bx + 1) * w / AMB_W).max(x0 + 1).min(w);
+            let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+            let step = ((x1 - x0) / 6).max(1);
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let i = y * pitch + x * bpp;
+                    if i + 2 < src.len() {
+                        r += src[i] as u64;
+                        g += src[i + 1] as u64;
+                        b += src[i + 2] as u64;
+                        n += 1;
+                    }
+                    x += step;
+                }
+                y += ((y1 - y0) / 6).max(1);
+            }
+            let o = (by * AMB_W + bx) * 4;
+            if n > 0 {
+                out[o] = (r / n) as u8;
+                out[o + 1] = (g / n) as u8;
+                out[o + 2] = (b / n) as u8;
+            }
+            out[o + 3] = 255;
+        }
+    }
+    out
+}
+
 // ---------------- player ----------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -447,13 +529,17 @@ unsafe impl Send for Player {}
 unsafe impl Sync for Player {}
 
 impl Player {
-    pub fn new(on_frame: impl Fn() + Send + Sync + 'static) -> Result<Player, String> {
+    /// `window`: Some(id) = o VLC desenha direto nessa janela (HWND/XID), como o VLC normal.
+    /// None = modo compatível: os quadros chegam na memória e o app desenha.
+    pub fn new(window: Option<u64>, on_frame: impl Fn() + Send + Sync + 'static) -> Result<Player, String> {
         let api = Arc::new(Api::load()?);
         let args: Vec<CString> = [
             "--no-video-title-show",
-            "--no-snapshot-preview",
             "--no-stats",
-            "--quiet",
+            if std::env::var_os("LAMPIAO_DEBUG").is_some() { "-vv" } else { "--quiet" },
+            "--no-osd",
+            "--no-snapshot-preview",
+            "--snapshot-format=png",
             "--sub-language=por,pt,pob,pt-BR,eng,en",
             "--network-caching=1500",
             "--file-caching=600",
@@ -480,8 +566,23 @@ impl Player {
                 hdr_hint: std::sync::atomic::AtomicBool::new(false),
                 on_frame: Box::new(on_frame),
             }));
-            (api.set_format_callbacks)(mp, Some(cb_format), Some(cb_cleanup));
-            (api.set_callbacks)(mp, Some(cb_lock), Some(cb_unlock), Some(cb_display), shared as *mut c_void);
+            match window {
+                Some(id) => {
+                    (api.set_key_input)(mp, 0);
+                    (api.set_mouse_input)(mp, 0);
+                    if cfg!(windows) {
+                        if let Some(f) = api.set_hwnd {
+                            f(mp, id as usize as *mut c_void);
+                        }
+                    } else if let Some(f) = api.set_xwindow {
+                        f(mp, id as u32);
+                    }
+                }
+                None => {
+                    (api.set_format_callbacks)(mp, Some(cb_format), Some(cb_cleanup));
+                    (api.set_callbacks)(mp, Some(cb_lock), Some(cb_unlock), Some(cb_display), shared as *mut c_void);
+                }
+            }
             Ok(Player { api, inst, mp, shared })
         }
     }
@@ -512,6 +613,19 @@ impl Player {
         Ok(())
     }
 
+    /// Miniatura do quadro atual em PNG (modo janela nativa, para o ambient light)
+    pub fn snapshot(&self, path: &Path, width: u32) -> bool {
+        let Ok(c) = CString::new(path.to_string_lossy().as_bytes()) else { return false };
+        unsafe { (self.api.take_snapshot)(self.mp, 0, c.as_ptr(), width, 0) == 0 }
+    }
+
+    /// Tamanho do vídeo (modo janela nativa)
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        let (mut w, mut h) = (0u32, 0u32);
+        let ok = unsafe { (self.api.video_get_size)(self.mp, 0, &mut w, &mut h) } == 0;
+        (ok && w > 0 && h > 0).then_some((w, h))
+    }
+
     /// Quadro mais novo, se chegou algum desde a última vez
     pub fn take_frame(&self) -> Option<VideoFrame> {
         unsafe { (*self.shared).ready.lock().unwrap().take() }
@@ -538,8 +652,8 @@ impl Player {
     pub fn is_hdr(&self) -> bool {
         let s = unsafe { &*self.shared };
         match *s.layout.lock().unwrap() {
-            Some(l) => l.fourcc.is_10bit() && (s.hdr_hint.load(std::sync::atomic::Ordering::Relaxed) || l.height >= 2000),
-            None => false,
+            Some(l) if l.fourcc != Fourcc::Rgba => l.fourcc.is_10bit() && (s.hdr_hint.load(std::sync::atomic::Ordering::Relaxed) || l.height >= 2000),
+            _ => false,
         }
     }
 
