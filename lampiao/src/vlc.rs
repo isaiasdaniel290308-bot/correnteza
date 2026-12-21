@@ -68,6 +68,12 @@ struct Api {
     set_mouse_input: unsafe extern "C" fn(*mut Mp, c_uint),
     take_snapshot: unsafe extern "C" fn(*mut Mp, c_uint, *const c_char, c_uint, c_uint) -> c_int,
     video_get_size: unsafe extern "C" fn(*mut Mp, c_uint, *mut c_uint, *mut c_uint) -> c_int,
+    set_crop: unsafe extern "C" fn(*mut Mp, *const c_char),
+    video_get_track: unsafe extern "C" fn(*mut Mp) -> c_int,
+    video_set_track: unsafe extern "C" fn(*mut Mp, c_int) -> c_int,
+    /// libvlccore: variáveis internas (margem da legenda)
+    var_create: Option<unsafe extern "C" fn(*mut Mp, *const c_char, c_int) -> c_int>,
+    var_set: Option<unsafe extern "C" fn(*mut Mp, *const c_char, c_int, i64) -> c_int>,
 }
 
 macro_rules! sym {
@@ -76,6 +82,25 @@ macro_rules! sym {
             .get(concat!($name, "\0").as_bytes())
             .map_err(|e| format!("libVLC sem {}: {}", $name, e))?
     };
+}
+
+/// Função do libvlccore (fica ao lado do libvlc)
+unsafe fn core_sym<T: Copy>(libvlc: &std::path::Path, name: &[u8]) -> Option<T> {
+    let names: Vec<std::path::PathBuf> = if cfg!(windows) {
+        vec![libvlc.with_file_name("libvlccore.dll")]
+    } else {
+        vec!["libvlccore.so.9".into(), "libvlccore.so".into()]
+    };
+    for n in names {
+        if let Ok(lib) = unsafe { Library::new(&n) } {
+            let f = unsafe { lib.get::<T>(name) }.ok().map(|f| *f);
+            std::mem::forget(lib);
+            if f.is_some() {
+                return f;
+            }
+        }
+    }
+    None
 }
 
 impl Api {
@@ -150,6 +175,11 @@ impl Api {
                         set_mouse_input: sym!(lib, "libvlc_video_set_mouse_input"),
                         take_snapshot: sym!(lib, "libvlc_video_take_snapshot"),
                         video_get_size: sym!(lib, "libvlc_video_get_size"),
+                        set_crop: sym!(lib, "libvlc_video_set_crop_geometry"),
+                        video_get_track: sym!(lib, "libvlc_video_get_track"),
+                        video_set_track: sym!(lib, "libvlc_video_set_track"),
+                        var_create: core_sym(&c, b"var_Create\0"),
+                        var_set: core_sym(&c, b"var_SetChecked\0"),
                         _lib: lib,
                     });
                 },
@@ -533,7 +563,8 @@ impl Player {
     /// None = modo compatível: os quadros chegam na memória e o app desenha.
     pub fn new(window: Option<u64>, on_frame: impl Fn() + Send + Sync + 'static) -> Result<Player, String> {
         let api = Arc::new(Api::load()?);
-        let args: Vec<CString> = [
+        let vout = std::env::var("LAMPIAO_VOUT").ok().map(|v| format!("--vout={}", v));
+        let mut list: Vec<&str> = vec![
             "--no-video-title-show",
             "--no-stats",
             if std::env::var_os("LAMPIAO_DEBUG").is_some() { "-vv" } else { "--quiet" },
@@ -544,7 +575,11 @@ impl Player {
             "--network-caching=1500",
             "--file-caching=600",
             "--avcodec-hw=any",
-        ]
+        ];
+        if let Some(v) = &vout {
+            list.push(v);
+        }
+        let args: Vec<CString> = list
         .iter()
         .map(|s| CString::new(*s).unwrap())
         .collect();
@@ -617,6 +652,30 @@ impl Player {
     pub fn snapshot(&self, path: &Path, width: u32) -> bool {
         let Ok(c) = CString::new(path.to_string_lossy().as_bytes()) else { return false };
         unsafe { (self.api.take_snapshot)(self.mp, 0, c.as_ptr(), width, 0) == 0 }
+    }
+
+    /// Sobe a legenda `px` pixels (do arquivo). Recria a saída de vídeo para valer agora.
+    pub fn set_sub_margin(&self, px: i32, restart_video: bool) -> bool {
+        let (Some(create), Some(set)) = (self.api.var_create, self.api.var_set) else { return false };
+        let name = CString::new("sub-margin").unwrap();
+        unsafe {
+            // 0x30 = VLC_VAR_INTEGER; a saída de vídeo herda do player
+            create(self.mp, name.as_ptr(), 0x30);
+            set(self.mp, name.as_ptr(), 0x30, px as i64);
+            if restart_video {
+                let t = (self.api.video_get_track)(self.mp);
+                if t >= 0 {
+                    (self.api.video_set_track)(self.mp, -1);
+                    (self.api.video_set_track)(self.mp, t);
+                    // recomeça do quadro-chave mais próximo (sem imagem quebrada)
+                    let now = (self.api.mp_get_time)(self.mp);
+                    if now > 0 {
+                        (self.api.mp_set_time)(self.mp, now);
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Tamanho do vídeo (modo janela nativa)

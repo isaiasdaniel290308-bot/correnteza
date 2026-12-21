@@ -245,7 +245,11 @@ struct App {
     /// janela filha onde o VLC desenha (modo direto). None = modo compatível
     native: Option<native::VideoWindow>,
     /// miniatura para o ambient light no modo direto (rgba AMB_W x AMB_H, número da foto)
-    snap: Arc<Mutex<(Vec<u8>, u64)>>,
+    snap: Arc<Mutex<Snap>>,
+    /// corte aplicado no VLC agora (topo, base em pixels do arquivo)
+    crop_px: (u32, u32),
+    /// tamanho original do arquivo (o VLC passa a informar o tamanho cortado depois do corte)
+    src_size: Option<(u32, u32)>,
     snap_on: Arc<AtomicBool>,
     /// áreas do app desenhadas por cima do vídeo neste quadro
     chrome: Vec<Rect>,
@@ -333,7 +337,9 @@ impl App {
             player: None,
             player_rx: Some(rx),
             native,
-            snap: Arc::new(Mutex::new((Vec::new(), 0))),
+            snap: Arc::new(Mutex::new(Snap::default())),
+            crop_px: (0, 0),
+            src_size: None,
             snap_on: Arc::new(AtomicBool::new(false)),
             chrome: Vec::new(),
             raw_down: false,
@@ -455,6 +461,16 @@ impl App {
                 self.length_ms = 0;
                 self.end_at = None;
                 self.first_frame_seen = false;
+                {
+                    let mut sn = self.snap.lock().unwrap();
+                    sn.generation += 1;
+                    sn.bars = (0.0, 0.0);
+                }
+                if self.crop_px.1 > 0 {
+                    p.set_sub_margin(0, false);
+                }
+                self.crop_px = (0, 0);
+                self.src_size = None;
                 self.rate = 1.0;
                 self.sub_delay = 0;
                 self.audio_delay = 0;
@@ -647,7 +663,20 @@ impl App {
         let Some(p) = self.player.clone() else { return };
         let (amb, serial) = if self.native.is_some() {
             if self.opened && self.pending.is_none() {
-                if let Some((w, h)) = p.video_size() {
+                if let Some((w, h)) = self.src_size.or_else(|| p.video_size()) {
+                    if self.src_size.is_none() {
+                        self.src_size = Some((w, h));
+                    }
+                    // faixas pretas gravadas na imagem: corta no VLC para o ambient light ocupar esse espaço
+                    // (a janela do vídeo é recortada para mostrar só a imagem; a legenda sobe para dentro dela)
+                    let bars = self.snap.lock().unwrap().bars;
+                    let want = ((bars.0 * h as f32).round() as u32, (bars.1 * h as f32).round() as u32);
+                    if want != self.crop_px && want.0 + want.1 < h / 2 {
+                        // sem como subir a legenda, não esconde as faixas (a legenda pode estar nelas)
+                        self.crop_px = if want.1 == 0 || p.set_sub_margin(want.1 as i32, true) { want } else { (0, 0) };
+                        if std::env::var_os("LAMPIAO_DEBUG").is_some() { eprintln!("[faixas] fonte {}x{} faixas {:?}", w, h, want); }
+                    }
+                    let h = h.saturating_sub(self.crop_px.0 + self.crop_px.1).max(1);
                     self.video_size = [w as usize, h as usize];
                     if matches!(p.state(), State::Playing | State::Paused) {
                         self.first_frame_seen = true;
@@ -656,7 +685,8 @@ impl App {
             }
             let on = self.first_frame_seen && self.settings.ambient > 0.0 && self.state == State::Playing;
             self.snap_on.store(on, Ordering::Relaxed);
-            self.snap.lock().unwrap().clone()
+            let sn = self.snap.lock().unwrap();
+            (sn.amb.clone(), sn.serial)
         } else {
             let mut g = self.gpu.lock().unwrap();
             // buffers já desenhados voltam para o VLC
@@ -1126,8 +1156,17 @@ impl App {
             if native_on {
                 let ppp = ctx.pixels_per_point();
                 let px = |v: f32| (v * ppp).round() as i32;
+                // janela do tamanho do quadro inteiro (com as faixas pretas do arquivo), recortada na imagem
+                let (bt, bb) = match self.src_size {
+                    Some((_, sh)) if self.crop_px.0 + self.crop_px.1 > 0 => {
+                        let k = vrect.height() / (sh - self.crop_px.0 - self.crop_px.1).max(1) as f32;
+                        (self.crop_px.0 as f32 * k, self.crop_px.1 as f32 * k)
+                    }
+                    _ => (0.0, 0.0),
+                };
                 let (x0, y0) = (px(vrect.left()), px(vrect.top()));
                 let (x1, y1) = (px(vrect.right()), px(vrect.bottom()));
+                let (ft, fb) = (px(vrect.top() - bt), px(vrect.bottom() + bb));
                 let holes: Vec<(i32, i32, i32, i32)> = self
                     .chrome
                     .iter()
@@ -1135,7 +1174,8 @@ impl App {
                     .filter(|r| r.is_positive())
                     .map(|r| (px(r.left()) - x0, px(r.top()) - y0, px(r.width()).max(1), px(r.height()).max(1)))
                     .collect();
-                nw.place(x0, y0, x1 - x0, y1 - y0, px(radius), &holes);
+                let holes: Vec<_> = holes.into_iter().map(|(x, y, w, h)| (x, y + (y0 - ft), w, h)).collect();
+                nw.place(x0, ft, x1 - x0, fb - ft, (0, y0 - ft, x1 - x0, y1 - y0), px(radius), &holes);
             }
         }
     }
@@ -1570,19 +1610,61 @@ impl App {
     }
 }
 
+#[derive(Default)]
+struct Snap {
+    amb: Vec<u8>,
+    serial: u64,
+    /// faixas pretas detectadas (fração da altura em cima e embaixo)
+    bars: (f32, f32),
+    generation: u64,
+}
+
+/// Linhas pretas em cima e embaixo de uma miniatura RGBA (faixas gravadas no arquivo)
+fn detect_bars(px: &[u8], w: usize, h: usize) -> Option<(usize, usize)> {
+    let dark = |y: usize| {
+        let row = &px[y * w * 4..(y + 1) * w * 4];
+        let mut max = 0u8;
+        let mut sum = 0u32;
+        for c in row.chunks_exact(4) {
+            let m = c[0].max(c[1]).max(c[2]);
+            max = max.max(m);
+            sum += m as u32;
+        }
+        max < 28 && sum / (w as u32).max(1) < 10
+    };
+    let top = (0..h).take_while(|&y| dark(y)).count();
+    let bot = (0..h).rev().take_while(|&y| dark(y)).count();
+    // imagem toda escura (fade, cena noturna) não diz nada
+    // legendas costumam ficar na faixa de baixo: vale a de cima, espelhada (letterbox é sempre centralizado)
+    if top == 0 || top * 2 >= h * 45 / 100 || bot > top + 2 + h / 40 {
+        return None;
+    }
+    Some((top, top))
+}
+
 /// Modo direto: tira uma miniatura do vídeo algumas vezes por segundo para o ambient light
-fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<(Vec<u8>, u64)>>, on: Arc<AtomicBool>, ctx: egui::Context) {
+fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBool>, ctx: egui::Context) {
     std::thread::spawn(move || {
         let path = std::env::temp_dir().join(format!("lampiao-amb-{}.png", std::process::id()));
         let mut serial = 0u64;
+        let mut generation = u64::MAX;
+        // faixas: precisa ver a mesma medida algumas vezes; depois só diminui (cena clara mostra a imagem inteira)
+        let mut cand: Option<((usize, usize), u32)> = None;
+        let mut best: Option<(f32, f32)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(220));
             let Some(p) = player.upgrade() else { break };
-            if !on.load(Ordering::Relaxed) {
+            let g = out.lock().unwrap().generation;
+            if g != generation {
+                generation = g;
+                cand = None;
+                best = None;
+            }
+            if !on.load(Ordering::Relaxed) && best.is_some() {
                 continue;
             }
             let _ = std::fs::remove_file(&path);
-            if !p.snapshot(&path, 96) {
+            if !p.snapshot(&path, 256) {
                 continue;
             }
             drop(p);
@@ -1598,17 +1680,47 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<(Vec<u8>, u64)>>, on: Ar
                 std::thread::sleep(Duration::from_millis(15));
             }
             let Some(bytes) = bytes else { continue };
-            if let Some(px) = decode_small_png(&bytes) {
-                serial += 1;
-                *out.lock().unwrap() = (px, serial);
-                ctx.request_repaint();
+            let Some((px, w, h)) = decode_small_png(&bytes) else { continue };
+            let now = detect_bars(&px, w, h);
+            if std::env::var_os("LAMPIAO_DEBUG").is_some() { eprintln!("[snap] {}x{} barras {:?} corte {:?}", w, h, now, best); }
+            // decide o corte uma vez por arquivo: mesma medida por ~3 s e proporção de cinema
+            if best.is_none() {
+                if let Some(b) = now.filter(|b| b.0 + b.1 > 0) {
+                    let aspect = w as f32 / (h - b.0 - b.1) as f32;
+                    let cinema = [1.85_f32, 2.0, 2.2, 2.35, 2.39, 2.4].iter().any(|a| (aspect - a).abs() < 0.07);
+                    match cand {
+                        Some((c, n)) if c.0.abs_diff(b.0) <= 1 && c.1.abs_diff(b.1) <= 1 => cand = Some((c, n + 1)),
+                        _ => cand = Some((b, 1)),
+                    }
+                    if let Some((c, n)) = cand {
+                        if n >= 14 && cinema {
+                            // fração da altura (meia linha a mais: a borda da miniatura é borrada)
+                            best = Some(((c.0 as f32 + 0.5) / h as f32, (c.1 as f32 + 0.5) / h as f32));
+                        }
+                    }
+                }
             }
+            // ambient light só da parte com imagem (a miniatura pode já vir cortada pelo VLC)
+            let (t, b) = now.unwrap_or((0, 0));
+            let hh = h - t - b;
+            let amb = vlc::downscale_rgba(&px[t * w * 4..(t + hh) * w * 4], w, hh, w * 4);
+            serial += 1;
+            {
+                let mut o = out.lock().unwrap();
+                if o.generation != generation {
+                    continue;
+                }
+                o.amb = amb;
+                o.serial = serial;
+                o.bars = best.unwrap_or((0.0, 0.0));
+            }
+            ctx.request_repaint();
         }
         let _ = std::fs::remove_file(&path);
     });
 }
 
-fn decode_small_png(bytes: &[u8]) -> Option<Vec<u8>> {
+fn decode_small_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = dec.read_info().ok()?;
@@ -1624,7 +1736,7 @@ fn decode_small_png(bytes: &[u8]) -> Option<Vec<u8>> {
     for i in 0..w * h {
         rgba[i * 4..i * 4 + 3].copy_from_slice(&buf[i * bpp..i * bpp + 3]);
     }
-    Some(vlc::downscale_rgba(&rgba, w, h, w * 4))
+    Some((rgba, w, h))
 }
 
 fn spinner(p: &egui::Painter, c: Pos2, t: f32) {

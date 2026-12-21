@@ -13,6 +13,7 @@ pub struct VideoWindow {
     shown: bool,
     rect: (i32, i32, i32, i32),
     radius: i32,
+    clip: (i32, i32, i32, i32),
     holes: Vec<(i32, i32, i32, i32)>,
 }
 
@@ -25,7 +26,7 @@ impl VideoWindow {
                 return Err("janela sem HWND".into());
             };
             let hwnd = unsafe { win::create_child(h.hwnd.get()) }?;
-            Ok(VideoWindow { hwnd, shown: true, rect: (0, 0, 0, 0), radius: -1, holes: Vec::new() })
+            Ok(VideoWindow { hwnd, shown: true, rect: (0, 0, 0, 0), radius: -1, clip: (0, 0, 0, 0), holes: Vec::new() })
         }
         #[cfg(target_os = "linux")]
         {
@@ -35,7 +36,7 @@ impl VideoWindow {
                 _ => return Err("janela sem X11".into()),
             };
             let x = unsafe { x11::X::create_child(parent_id) }?;
-            Ok(VideoWindow { x: Some(x), shown: true, rect: (0, 0, 0, 0), radius: -1, holes: Vec::new() })
+            Ok(VideoWindow { x: Some(x), shown: true, rect: (0, 0, 0, 0), radius: -1, clip: (0, 0, 0, 0), holes: Vec::new() })
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -63,21 +64,23 @@ impl VideoWindow {
     /// Posição e tamanho em pixels físicos, relativos à área interna da janela.
     /// `holes` (relativos à própria janela do vídeo) ficam vazados para os controles
     /// do app aparecerem por cima.
-    pub fn place(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, holes: &[(i32, i32, i32, i32)]) {
+    /// `clip` (relativo à janela do vídeo) é a parte que aparece: as faixas pretas do arquivo ficam de fora.
+    pub fn place(&mut self, x: i32, y: i32, w: i32, h: i32, clip: (i32, i32, i32, i32), radius: i32, holes: &[(i32, i32, i32, i32)]) {
         let r = (x, y, w.max(1), h.max(1));
-        if r == self.rect && radius == self.radius && holes == self.holes.as_slice() {
+        if r == self.rect && radius == self.radius && clip == self.clip && holes == self.holes.as_slice() {
             return;
         }
         let moved = r != self.rect;
         self.rect = r;
         self.radius = radius;
+        self.clip = clip;
         self.holes = holes.to_vec();
         #[cfg(windows)]
         unsafe {
             if moved {
                 win::move_window(self.hwnd, r.0, r.1, r.2, r.3);
             }
-            win::shape(self.hwnd, r.2, r.3, radius, holes);
+            win::shape(self.hwnd, clip, radius, holes);
         }
         #[cfg(not(windows))]
         let _ = moved;
@@ -168,12 +171,9 @@ mod win {
     }
 
     /// Recorte da janela: cantos arredondados e buracos para os controles
-    pub unsafe fn shape(h: isize, w: i32, hh: i32, r: i32, holes: &[(i32, i32, i32, i32)]) {
-        if r <= 0 && holes.is_empty() {
-            SetWindowRgn(h as *mut c_void, std::ptr::null_mut(), 1);
-            return;
-        }
-        let rgn = if r > 0 { CreateRoundRectRgn(0, 0, w + 1, hh + 1, r * 2, r * 2) } else { CreateRectRgn(0, 0, w, hh) };
+    pub unsafe fn shape(h: isize, clip: (i32, i32, i32, i32), r: i32, holes: &[(i32, i32, i32, i32)]) {
+        let (cx, cy, w, hh) = clip;
+        let rgn = if r > 0 { CreateRoundRectRgn(cx, cy, cx + w + 1, cy + hh + 1, r * 2, r * 2) } else { CreateRectRgn(cx, cy, cx + w, cy + hh) };
         for &(x, y, hw, hh2) in holes {
             let hole = CreateRectRgn(x, y, x + hw, y + hh2);
             CombineRgn(rgn, rgn, hole, 4); // RGN_DIFF
