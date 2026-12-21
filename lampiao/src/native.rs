@@ -118,6 +118,20 @@ pub fn left_down() -> Option<bool> {
     }
 }
 
+/// Miniatura RGBA (largura `tw`) de um pedaço da tela, em pixels físicos.
+/// Usada para o ambient light sem pedir nada ao VLC (as fotos do VLC fazem a legenda piscar).
+pub fn capture(rect: (i32, i32, i32, i32), tw: i32) -> Option<(Vec<u8>, usize, usize)> {
+    #[cfg(windows)]
+    unsafe {
+        return win::capture(rect, tw);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (rect, tw);
+        None
+    }
+}
+
 /// Posição do cursor na tela (o mouse em cima do vídeo não chega no egui)
 pub fn cursor_pos() -> Option<(i32, i32)> {
     #[cfg(windows)]
@@ -168,6 +182,84 @@ mod win {
         fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> *mut c_void;
         fn CombineRgn(dst: *mut c_void, a: *mut c_void, b: *mut c_void, mode: i32) -> i32;
         fn DeleteObject(o: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        xppm: i32,
+        yppm: i32,
+        clr_used: u32,
+        clr_important: u32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, dc: *mut c_void) -> i32;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(dc: *mut c_void) -> *mut c_void;
+        fn CreateCompatibleBitmap(dc: *mut c_void, w: i32, h: i32) -> *mut c_void;
+        fn SelectObject(dc: *mut c_void, o: *mut c_void) -> *mut c_void;
+        fn DeleteDC(dc: *mut c_void) -> i32;
+        fn SetStretchBltMode(dc: *mut c_void, mode: i32) -> i32;
+        fn SetBrushOrgEx(dc: *mut c_void, x: i32, y: i32, old: *mut c_void) -> i32;
+        fn StretchBlt(dst: *mut c_void, x: i32, y: i32, w: i32, h: i32, src: *mut c_void, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32) -> i32;
+        fn GetDIBits(dc: *mut c_void, bmp: *mut c_void, start: u32, lines: u32, bits: *mut c_void, bi: *mut BitmapInfoHeader, usage: u32) -> i32;
+    }
+
+    pub unsafe fn capture(rect: (i32, i32, i32, i32), tw: i32) -> Option<(Vec<u8>, usize, usize)> {
+        let (x, y, w, h) = rect;
+        if w < 8 || h < 8 {
+            return None;
+        }
+        let th = ((h as i64 * tw as i64) / w as i64).clamp(4, 512) as i32;
+        let screen = GetDC(std::ptr::null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, tw, th);
+        let old = SelectObject(mem, bmp);
+        SetStretchBltMode(mem, 4); // HALFTONE: média dos pixels
+        SetBrushOrgEx(mem, 0, 0, std::ptr::null_mut());
+        let ok = StretchBlt(mem, 0, 0, tw, th, screen, x, y, w, h, 0x00CC_0020) != 0; // SRCCOPY
+        let mut out = vec![0u8; (tw * th * 4) as usize];
+        let mut bi = BitmapInfoHeader {
+            size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            width: tw,
+            height: -th, // de cima para baixo
+            planes: 1,
+            bit_count: 32,
+            compression: 0,
+            size_image: 0,
+            xppm: 0,
+            yppm: 0,
+            clr_used: 0,
+            clr_important: 0,
+        };
+        SelectObject(mem, old);
+        let lines = if ok { GetDIBits(mem, bmp, 0, th as u32, out.as_mut_ptr() as *mut c_void, &mut bi, 0) } else { 0 };
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        if lines <= 0 {
+            return None;
+        }
+        // BGRA -> RGBA
+        for px in out.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Some((out, tw as usize, th as usize))
     }
 
     /// Recorte da janela: cantos arredondados e buracos para os controles

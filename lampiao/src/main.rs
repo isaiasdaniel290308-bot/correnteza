@@ -1151,6 +1151,9 @@ impl App {
         self.draw_menu(ctx, full);
 
         // ---- janela do vídeo (modo direto) ----
+        if self.native.is_some() && !native_on {
+            self.snap.lock().unwrap().screen_rect = None;
+        }
         if let Some(nw) = self.native.as_mut() {
             nw.show(native_on);
             if native_on {
@@ -1174,6 +1177,26 @@ impl App {
                     .filter(|r| r.is_positive())
                     .map(|r| (px(r.left()) - x0, px(r.top()) - y0, px(r.width()).max(1), px(r.height()).max(1)))
                     .collect();
+                // área que o ambient light lê: o quadro inteiro até decidir as faixas, depois só a imagem,
+                // sem as barras do app que estiverem por cima
+                {
+                    let decided = self.crop_px.0 + self.crop_px.1 > 0;
+                    let mut cap = if decided { vrect } else { Rect::from_min_max(pos2(vrect.left(), vrect.top() - bt), pos2(vrect.right(), vrect.bottom() + bb)) };
+                    for r in &self.chrome {
+                        let r = r.intersect(cap);
+                        if r.is_positive() && r.width() > cap.width() * 0.6 {
+                            if r.center().y < cap.center().y {
+                                cap.min.y = cap.min.y.max(r.max.y);
+                            } else {
+                                cap.max.y = cap.max.y.min(r.min.y);
+                            }
+                        }
+                    }
+                    let inner = ctx.input(|i| i.viewport().inner_rect);
+                    self.snap.lock().unwrap().screen_rect = inner.filter(|_| cap.height() > 8.0).map(|inner| {
+                        (px(inner.left() + cap.left()), px(inner.top() + cap.top()), px(cap.width()), px(cap.height()))
+                    });
+                }
                 let holes: Vec<_> = holes.into_iter().map(|(x, y, w, h)| (x, y + (y0 - ft), w, h)).collect();
                 nw.place(x0, ft, x1 - x0, fb - ft, (0, y0 - ft, x1 - x0, y1 - y0), px(radius), &holes);
             }
@@ -1617,6 +1640,8 @@ struct Snap {
     /// faixas pretas detectadas (fração da altura em cima e embaixo)
     bars: (f32, f32),
     generation: u64,
+    /// onde o vídeo aparece na tela (pixels físicos): o ambient light lê dali
+    screen_rect: Option<(i32, i32, i32, i32)>,
 }
 
 /// Linhas pretas em cima e embaixo de uma miniatura RGBA (faixas gravadas no arquivo)
@@ -1663,24 +1688,15 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBo
             if !on.load(Ordering::Relaxed) && best.is_some() {
                 continue;
             }
-            let _ = std::fs::remove_file(&path);
-            if !p.snapshot(&path, 256) {
-                continue;
-            }
+            // lê a tela (Windows); a foto do VLC fica de reserva, porque faz a legenda piscar
+            let rect = out.lock().unwrap().screen_rect;
+            let shot = match rect.and_then(|r| native::capture(r, 256)) {
+                Some(s) => Some(s),
+                None if cfg!(windows) && rect.is_some() => None,
+                None => vlc_snapshot(&p, &path),
+            };
             drop(p);
-            // o VLC grava o arquivo um instante depois
-            let mut bytes = None;
-            for _ in 0..15 {
-                if let Ok(b) = std::fs::read(&path) {
-                    if b.len() > 64 && b.ends_with(&[0xAE, 0x42, 0x60, 0x82]) {
-                        bytes = Some(b);
-                        break;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            let Some(bytes) = bytes else { continue };
-            let Some((px, w, h)) = decode_small_png(&bytes) else { continue };
+            let Some((px, w, h)) = shot else { continue };
             let now = detect_bars(&px, w, h);
             if std::env::var_os("LAMPIAO_DEBUG").is_some() { eprintln!("[snap] {}x{} barras {:?} corte {:?}", w, h, now, best); }
             // decide o corte uma vez por arquivo: mesma medida por ~3 s e proporção de cinema
@@ -1718,6 +1734,23 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBo
         }
         let _ = std::fs::remove_file(&path);
     });
+}
+
+fn vlc_snapshot(p: &Player, path: &std::path::Path) -> Option<(Vec<u8>, usize, usize)> {
+    let _ = std::fs::remove_file(path);
+    if !p.snapshot(path, 256) {
+        return None;
+    }
+    // o VLC grava o arquivo um instante depois
+    for _ in 0..15 {
+        if let Ok(b) = std::fs::read(path) {
+            if b.len() > 64 && b.ends_with(&[0xAE, 0x42, 0x60, 0x82]) {
+                return decode_small_png(&b);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    None
 }
 
 fn decode_small_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
