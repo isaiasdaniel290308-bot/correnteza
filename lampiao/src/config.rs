@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Velocidade da luz: tempo de resposta e nome no menu
+pub const AMBIENT_SPEEDS: [(f32, &str); 3] = [(2.0, "muito calmo"), (0.9, "calmo"), (0.35, "rápido")];
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
@@ -12,6 +15,8 @@ pub struct Settings {
     pub muted: bool,
     /// 0 = desligado, 0.45 suave, 0.75 médio, 1.0 forte
     pub ambient: f32,
+    /// tempo de resposta do ambient light, em segundos (ver AMBIENT_SPEEDS)
+    pub ambient_tau: f32,
     pub auto_next: bool,
     /// "janela" = o VLC desenha direto (fluido, como o VLC); "compativel" = o app desenha os quadros
     pub video_mode: String,
@@ -26,6 +31,7 @@ impl Default for Settings {
             volume: 100,
             muted: false,
             ambient: 0.75,
+            ambient_tau: 0.9,
             auto_next: true,
             video_mode: "janela".into(),
             positions: HashMap::new(),

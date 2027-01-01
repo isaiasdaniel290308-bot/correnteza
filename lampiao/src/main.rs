@@ -1,6 +1,7 @@
 // Lampião: player de vídeo baseado na libVLC, com ambient light.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ambient;
 mod config;
 mod gpu;
 mod icons;
@@ -270,10 +271,12 @@ struct App {
     /// quadro ainda não enviado para a GPU + desenhista (vivem no thread de desenho)
     gpu: Arc<std::sync::Mutex<GpuState>>,
     video_size: [usize; 2],
-    amb: [Option<TextureHandle>; 2],
-    amb_front: usize,
+    light: ambient::Light,
+    amb_tex: Option<TextureHandle>,
     amb_serial: u64,
-    amb_changed: Instant,
+    amb_step: Instant,
+    /// a luz ainda está caminhando até a cor da cena
+    amb_moving: bool,
 
     time_ms: i64,
     length_ms: i64,
@@ -354,10 +357,11 @@ impl App {
             opened_at: Instant::now(),
             gpu: Arc::new(std::sync::Mutex::new(GpuState::default())),
             video_size: [0, 0],
-            amb: [None, None],
-            amb_front: 0,
+            light: ambient::Light::default(),
+            amb_tex: None,
             amb_serial: 0,
-            amb_changed: Instant::now(),
+            amb_step: Instant::now(),
+            amb_moving: false,
             time_ms: 0,
             length_ms: 0,
             state: State::Idle,
@@ -461,6 +465,7 @@ impl App {
                 self.length_ms = 0;
                 self.end_at = None;
                 self.first_frame_seen = false;
+                self.light.reset();
                 {
                     let mut sn = self.snap.lock().unwrap();
                     sn.generation += 1;
@@ -704,27 +709,22 @@ impl App {
             drop(g);
             p.ambient()
         };
-        if serial != self.amb_serial && serial > 0 && amb.len() == AMB_W * AMB_H * 4 {
+        if serial != self.amb_serial && serial > 0 {
             self.amb_serial = serial;
-            let mut fl: Vec<[f32; 3]> = amb.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
-            blur_small(&mut fl, AMB_W, AMB_H, 2, 3);
-            // realça um pouco a cor e escurece de leve, como uma luz refletida
-            let px: Vec<Color32> = fl
-                .iter()
-                .map(|c| {
-                    let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-                    let sat = |v: f32| ((l + (v - l) * 1.35) * 0.88).clamp(0.0, 255.0) as u8;
-                    Color32::from_rgb(sat(c[0]), sat(c[1]), sat(c[2]))
-                })
-                .collect();
+            self.light.push(&amb);
+            self.amb_moving = true;
+        }
+        let dt = self.amb_step.elapsed().as_secs_f32();
+        // a janela pode redesenhar mais rápido que isso (mouse): a luz não precisa
+        if self.amb_moving && self.settings.ambient > 0.0 && dt >= 0.015 {
+            self.amb_step = Instant::now();
+            self.amb_moving = self.light.step(dt, self.settings.ambient_tau);
+            let px = self.light.pixels().map(|c| Color32::from_rgb(c[0], c[1], c[2])).collect();
             let img = egui::ColorImage::new([AMB_W, AMB_H], px);
-            let back = 1 - self.amb_front;
-            match &mut self.amb[back] {
+            match &mut self.amb_tex {
                 Some(t) => t.set(img, TextureOptions::LINEAR),
-                None => self.amb[back] = Some(ctx.load_texture(format!("amb{}", back), img, TextureOptions::LINEAR)),
+                None => self.amb_tex = Some(ctx.load_texture("amb", img, TextureOptions::LINEAR)),
             }
-            self.amb_front = back;
-            self.amb_changed = Instant::now();
         }
     }
 
@@ -938,41 +938,6 @@ fn glow_mesh(tex: egui::TextureId, video: Rect, spread: f32, strength: f32) -> S
     Shape::mesh(m)
 }
 
-/// Desfoque em caixa (3 passadas ~ gaussiano) na miniatura, com borda presa
-fn blur_small(px: &mut [[f32; 3]], w: usize, h: usize, r: usize, passes: usize) {
-    let mut tmp = vec![[0f32; 3]; w * h];
-    for _ in 0..passes {
-        for y in 0..h {
-            for x in 0..w {
-                let mut acc = [0f32; 3];
-                for k in 0..=2 * r {
-                    let xx = (x as isize + k as isize - r as isize).clamp(0, w as isize - 1) as usize;
-                    let p = px[y * w + xx];
-                    acc[0] += p[0];
-                    acc[1] += p[1];
-                    acc[2] += p[2];
-                }
-                let n = (2 * r + 1) as f32;
-                tmp[y * w + x] = [acc[0] / n, acc[1] / n, acc[2] / n];
-            }
-        }
-        for y in 0..h {
-            for x in 0..w {
-                let mut acc = [0f32; 3];
-                for k in 0..=2 * r {
-                    let yy = (y as isize + k as isize - r as isize).clamp(0, h as isize - 1) as usize;
-                    let p = tmp[yy * w + x];
-                    acc[0] += p[0];
-                    acc[1] += p[1];
-                    acc[2] += p[2];
-                }
-                let n = (2 * r + 1) as f32;
-                px[y * w + x] = [acc[0] / n, acc[1] / n, acc[2] / n];
-            }
-        }
-    }
-}
-
 fn with_alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
@@ -997,7 +962,7 @@ impl eframe::App for App {
             .show(ctx, |ui| self.draw(ui, ctx, idle));
 
         // animações (brilho trocando, barra sumindo)
-        if self.amb_changed.elapsed() < Duration::from_millis(900) || !idle || self.osd.is_some() {
+        if self.amb_moving || !idle || self.osd.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1026,14 +991,9 @@ impl App {
 
         // ---- ambient light ----
         if show_amb {
-            let fade = (self.amb_changed.elapsed().as_secs_f32() / 0.8).min(1.0);
-            let front = self.amb_front;
             let spread = 1.0 + (0.42 * (full.width() / vrect.width().max(1.0))).min(0.55);
-            if let Some(t) = &self.amb[1 - front] {
-                painter.add(glow_mesh(t.id(), vrect, spread, ambient * (1.0 - fade)));
-            }
-            if let Some(t) = &self.amb[front] {
-                painter.add(glow_mesh(t.id(), vrect, spread, ambient * fade.max(0.001)));
+            if let Some(t) = self.amb_tex.as_ref().filter(|_| self.light.has_light()) {
+                painter.add(glow_mesh(t.id(), vrect, spread, ambient));
             }
         }
 
@@ -1557,6 +1517,12 @@ impl App {
                         (name.to_string(), (self.settings.ambient - l).abs() < 0.05, Box::new(move |a: &mut App| a.set_ambient(l)) as Box<dyn FnOnce(&mut App)>)
                     })
                     .collect();
+                for (tau, name) in config::AMBIENT_SPEEDS {
+                    v.push((format!("Movimento {}", name), (self.settings.ambient_tau - tau).abs() < 0.05, Box::new(move |a: &mut App| {
+                        a.settings.ambient_tau = tau;
+                        a.settings.save();
+                    }) as Box<dyn FnOnce(&mut App)>));
+                }
                 let compat = self.settings.video_mode == "compativel";
                 for (mode, name) in [("janela", "Vídeo direto (recomendado)"), ("compativel", "Vídeo modo compatível")] {
                     let on = (mode == "compativel") == compat;
@@ -1690,10 +1656,14 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBo
             }
             // lê a tela (Windows); a foto do VLC fica de reserva, porque faz a legenda piscar
             let rect = out.lock().unwrap().screen_rect;
+            let mut from_screen = true;
             let shot = match rect.and_then(|r| native::capture(r, 256)) {
                 Some(s) => Some(s),
                 None if cfg!(windows) && rect.is_some() => None,
-                None => vlc_snapshot(&p, &path),
+                None => {
+                    from_screen = false;
+                    vlc_snapshot(&p, &path)
+                }
             };
             drop(p);
             let Some((px, w, h)) = shot else { continue };
@@ -1716,10 +1686,17 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBo
                     }
                 }
             }
-            // ambient light só da parte com imagem (a miniatura pode já vir cortada pelo VLC)
-            let (t, b) = now.unwrap_or((0, 0));
+            // ambient light só da parte com imagem. Uma cena escura em cima parece faixa preta por um
+            // instante: só corta uma medida que se repete, senão a área lida (e a luz) muda sozinha
+            let (t, b) = match (best, cand) {
+                // a tela já mostra só a imagem; a miniatura do VLC pode vir com ou sem as faixas
+                (Some(_), _) if from_screen => (0, 0),
+                (Some(_), _) => now.unwrap_or((0, 0)),
+                (None, Some((c, n))) if n >= 4 => c,
+                _ => (0, 0),
+            };
             let hh = h - t - b;
-            let amb = vlc::downscale_rgba(&px[t * w * 4..(t + hh) * w * 4], w, hh, w * 4);
+            let amb = ambient::sample(&px[t * w * 4..(t + hh) * w * 4], w, hh);
             serial += 1;
             {
                 let mut o = out.lock().unwrap();
