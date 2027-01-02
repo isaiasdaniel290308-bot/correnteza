@@ -10,6 +10,8 @@ use std::time::Instant;
 
 use libloading::Library;
 
+use crate::config::{AudioCfg, PictureCfg, SubsCfg};
+
 type Inst = c_void;
 type Media = c_void;
 type Mp = c_void;
@@ -19,6 +21,14 @@ struct TrackDesc {
     id: c_int,
     name: *mut c_char,
     next: *mut TrackDesc,
+}
+
+/// vlc_list_t do VLC 3: tipo, quantidade e objetos (8 bytes cada)
+#[repr(C)]
+struct ObjList {
+    kind: c_int,
+    count: c_int,
+    values: *mut *mut c_void,
 }
 
 type LockCb = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut c_void;
@@ -71,8 +81,19 @@ struct Api {
     set_crop: unsafe extern "C" fn(*mut Mp, *const c_char),
     video_get_track: unsafe extern "C" fn(*mut Mp) -> c_int,
     video_set_track: unsafe extern "C" fn(*mut Mp, c_int) -> c_int,
-    /// libvlccore: variáveis internas (margem da legenda)
+    next_frame: unsafe extern "C" fn(*mut Mp),
+    adjust_int: unsafe extern "C" fn(*mut Mp, c_uint, c_int),
+    adjust_float: unsafe extern "C" fn(*mut Mp, c_uint, c_float),
+    eq_new: unsafe extern "C" fn() -> *mut c_void,
+    eq_release: unsafe extern "C" fn(*mut c_void),
+    eq_preamp: unsafe extern "C" fn(*mut c_void, c_float) -> c_int,
+    eq_amp: unsafe extern "C" fn(*mut c_void, c_float, c_uint) -> c_int,
+    eq_set: unsafe extern "C" fn(*mut Mp, *mut c_void) -> c_int,
+    /// libvlccore: variáveis internas (margem e estilo da legenda, línguas)
     var_create: Option<unsafe extern "C" fn(*mut Mp, *const c_char, c_int) -> c_int>,
+    list_children: Option<unsafe extern "C" fn(*mut c_void) -> *mut ObjList>,
+    list_release: Option<unsafe extern "C" fn(*mut ObjList)>,
+    var_type: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>,
     var_set: Option<unsafe extern "C" fn(*mut Mp, *const c_char, c_int, i64) -> c_int>,
 }
 
@@ -178,7 +199,18 @@ impl Api {
                         set_crop: sym!(lib, "libvlc_video_set_crop_geometry"),
                         video_get_track: sym!(lib, "libvlc_video_get_track"),
                         video_set_track: sym!(lib, "libvlc_video_set_track"),
+                        next_frame: sym!(lib, "libvlc_media_player_next_frame"),
+                        adjust_int: sym!(lib, "libvlc_video_set_adjust_int"),
+                        adjust_float: sym!(lib, "libvlc_video_set_adjust_float"),
+                        eq_new: sym!(lib, "libvlc_audio_equalizer_new"),
+                        eq_release: sym!(lib, "libvlc_audio_equalizer_release"),
+                        eq_preamp: sym!(lib, "libvlc_audio_equalizer_set_preamp"),
+                        eq_amp: sym!(lib, "libvlc_audio_equalizer_set_amp_at_index"),
+                        eq_set: sym!(lib, "libvlc_media_player_set_equalizer"),
                         var_create: core_sym(&c, b"var_Create\0"),
+                        list_children: core_sym(&c, b"vlc_list_children\0"),
+                        list_release: core_sym(&c, b"vlc_list_release\0"),
+                        var_type: core_sym(&c, b"var_Type\0"),
                         var_set: core_sym(&c, b"var_SetChecked\0"),
                         _lib: lib,
                     });
@@ -317,6 +349,7 @@ struct Shared {
     ambient: Mutex<(Vec<u8>, u64)>,
     last_amb: Mutex<Instant>,
     hdr_hint: std::sync::atomic::AtomicBool,
+    amb_every: std::sync::atomic::AtomicU32,
     on_frame: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -406,7 +439,7 @@ unsafe extern "C" fn cb_display(opaque: *mut c_void, pic: *mut c_void) {
     }
     {
         let mut last = shared.last_amb.lock().unwrap();
-        if last.elapsed().as_millis() >= 120 {
+        if last.elapsed().as_millis() as u32 + 4 >= shared.amb_every.load(std::sync::atomic::Ordering::Relaxed) {
             *last = Instant::now();
             let hdr = l.fourcc.is_10bit() && (shared.hdr_hint.load(std::sync::atomic::Ordering::Relaxed) || l.height >= 2000);
             let small = downscale_yuv(&buf, &l, hdr);
@@ -571,11 +604,12 @@ impl Player {
             "--no-osd",
             "--no-snapshot-preview",
             "--snapshot-format=png",
-            "--sub-language=por,pt,pob,pt-BR,eng,en",
             "--network-caching=1500",
             "--file-caching=600",
             "--avcodec-hw=any",
         ];
+        // modo noite: levanta as falas e segura os picos (o filtro em si liga em set_sound)
+        list.extend(["--compressor-threshold=-24", "--compressor-ratio=6", "--compressor-makeup-gain=7", "--compressor-attack=5"]);
         if let Some(v) = &vout {
             list.push(v);
         }
@@ -599,6 +633,7 @@ impl Player {
                 ambient: Mutex::new((vec![0; AMB_W * AMB_H * 4], 0)),
                 last_amb: Mutex::new(Instant::now()),
                 hdr_hint: std::sync::atomic::AtomicBool::new(false),
+                amb_every: std::sync::atomic::AtomicU32::new(33),
                 on_frame: Box::new(on_frame),
             }));
             match window {
@@ -654,28 +689,125 @@ impl Player {
         unsafe { (self.api.take_snapshot)(self.mp, 0, c.as_ptr(), width, 0) == 0 }
     }
 
-    /// Sobe a legenda `px` pixels (do arquivo). Recria a saída de vídeo para valer agora.
-    pub fn set_sub_margin(&self, px: i32, restart_video: bool) -> bool {
+    /// Variável interna do VLC no player; a saída de vídeo, o texto e o som herdam dele
+    fn var(&self, name: &str, kind: c_int, raw: i64) -> bool {
         let (Some(create), Some(set)) = (self.api.var_create, self.api.var_set) else { return false };
-        let name = CString::new("sub-margin").unwrap();
+        let name = CString::new(name).unwrap();
         unsafe {
-            // 0x30 = VLC_VAR_INTEGER; a saída de vídeo herda do player
-            create(self.mp, name.as_ptr(), 0x30);
-            set(self.mp, name.as_ptr(), 0x30, px as i64);
-            if restart_video {
-                let t = (self.api.video_get_track)(self.mp);
-                if t >= 0 {
-                    (self.api.video_set_track)(self.mp, -1);
-                    (self.api.video_set_track)(self.mp, t);
-                    // recomeça do quadro-chave mais próximo (sem imagem quebrada)
-                    let now = (self.api.mp_get_time)(self.mp);
-                    if now > 0 {
-                        (self.api.mp_set_time)(self.mp, now);
-                    }
+            create(self.mp, name.as_ptr(), kind);
+            set(self.mp, name.as_ptr(), kind, raw) == 0
+        }
+    }
+    fn var_int(&self, name: &str, v: i64) -> bool {
+        self.var(name, 0x30, v)
+    }
+    fn var_bool(&self, name: &str, v: bool) -> bool {
+        self.var(name, 0x20, v as i64)
+    }
+    fn var_str(&self, name: &str, v: &str) -> bool {
+        let Ok(c) = CString::new(v) else { return false };
+        // o VLC faz a própria cópia do texto
+        self.var(name, 0x40, c.as_ptr() as usize as i64)
+    }
+
+    /// Sobe a legenda `px` pixels (do arquivo). Vale quando a saída de vídeo é recriada.
+    pub fn set_sub_margin(&self, px: i32) -> bool {
+        self.var_int("sub-margin", px as i64)
+    }
+
+    pub fn set_sub_style(&self, c: &SubsCfg) {
+        let d = SubsCfg::default();
+        let c = if c.custom { c } else { &d };
+        let rgb = |c: [u8; 3]| ((c[0] as i64) << 16) | ((c[1] as i64) << 8) | c[2] as i64;
+        self.var_int("sub-text-scale", c.scale as i64);
+        self.var_int("freetype-color", rgb(c.color));
+        self.var_bool("freetype-bold", c.bold);
+        self.var_int("freetype-outline-thickness", c.outline as i64);
+        self.var_int("freetype-background-opacity", (c.background.clamp(0.0, 1.0) * 255.0) as i64);
+    }
+
+    pub fn set_languages(&self, audio: &str, subs: &str) {
+        self.var_str("audio-language", audio);
+        self.var_str("sub-language", subs);
+    }
+
+    /// Recria a saída de vídeo para valer agora o que só é lido ao criar (legenda)
+    pub fn restart_video(&self) {
+        unsafe {
+            let t = (self.api.video_get_track)(self.mp);
+            if t >= 0 {
+                (self.api.video_set_track)(self.mp, -1);
+                (self.api.video_set_track)(self.mp, t);
+                // recomeça do quadro-chave mais próximo (sem imagem quebrada)
+                let now = (self.api.mp_get_time)(self.mp);
+                if now > 0 {
+                    (self.api.mp_set_time)(self.mp, now);
                 }
             }
         }
-        true
+    }
+
+    pub fn set_picture(&self, c: &PictureCfg) {
+        unsafe {
+            (self.api.adjust_int)(self.mp, 0, c.adjust as c_int);
+            if c.adjust {
+                for (i, v) in [(1, c.contrast), (2, c.brightness), (3, c.hue), (4, c.saturation), (5, c.gamma)] {
+                    (self.api.adjust_float)(self.mp, i, v);
+                }
+            }
+        }
+    }
+
+    /// Equalizador e modo noite, na hora
+    pub fn set_sound(&self, c: &AudioCfg) {
+        unsafe {
+            if !c.eq {
+                (self.api.eq_set)(self.mp, std::ptr::null_mut());
+            } else {
+                let e = (self.api.eq_new)();
+                if e.is_null() {
+                    return;
+                }
+                // no VLC, 12 dB de ganho é o volume original
+                (self.api.eq_preamp)(e, (c.preamp + 12.0).clamp(-20.0, 20.0));
+                for (i, b) in c.bands.iter().enumerate() {
+                    (self.api.eq_amp)(e, *b, i as c_uint);
+                }
+                (self.api.eq_set)(self.mp, e);
+                (self.api.eq_release)(e);
+            }
+            // a libVLC só sabe ligar o equalizador; o compressor entra direto na saída de som,
+            // que é o filho do player que tem a variável "audio-filter"
+            let (Some(children), Some(release), Some(kind), Some(set)) = (self.api.list_children, self.api.list_release, self.api.var_type, self.api.var_set) else { return };
+            let filters = match (c.eq, c.night) {
+                (true, true) => c"equalizer:compressor",
+                (true, false) => c"equalizer",
+                (false, true) => c"compressor",
+                (false, false) => c"",
+            };
+            let name = c"audio-filter";
+            let list = children(self.mp);
+            if list.is_null() {
+                return;
+            }
+            for i in 0..(*list).count.max(0) as usize {
+                let obj = *(*list).values.add(i);
+                if !obj.is_null() && kind(obj, name.as_ptr()) & 0xF0 == 0x40 {
+                    set(obj, name.as_ptr(), 0x40, filters.as_ptr() as usize as i64);
+                }
+            }
+            release(list);
+        }
+    }
+
+    pub fn next_frame(&self) {
+        unsafe { (self.api.next_frame)(self.mp) }
+    }
+
+    /// Leituras por segundo para a luz, no modo compatível
+    pub fn set_light_rate(&self, per_sec: f32) {
+        let ms = (1000.0 / per_sec.clamp(2.0, 60.0)) as u32;
+        unsafe { (*self.shared).amb_every.store(ms, std::sync::atomic::Ordering::Relaxed) }
     }
 
     /// Tamanho do vídeo (modo janela nativa)
@@ -750,9 +882,9 @@ impl Player {
     pub fn set_rate(&self, r: f32) {
         unsafe { (self.api.mp_set_rate)(self.mp, r) };
     }
-    /// 0..=150
+    /// 0..=200
     pub fn set_volume(&self, v: i32) {
-        unsafe { (self.api.audio_set_volume)(self.mp, v.clamp(0, 150)) };
+        unsafe { (self.api.audio_set_volume)(self.mp, v.clamp(0, 200)) };
     }
     pub fn set_mute(&self, m: bool) {
         unsafe { (self.api.audio_set_mute)(self.mp, m as c_int) }

@@ -5,11 +5,13 @@ mod ambient;
 mod config;
 mod gpu;
 mod icons;
+mod keys;
 mod native;
+mod panel;
 mod vlc;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -18,12 +20,35 @@ use eframe::egui::{
     Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 
-use config::Settings;
+use config::{AtEnd, Fill, LIGHT_PRESETS, Settings, Wheel};
 use icons::Icon;
 use vlc::{Player, State, AMB_H, AMB_W};
 
-const BG: Color32 = Color32::from_rgb(8, 8, 10);
-const ACCENT: Color32 = Color32::from_rgb(232, 163, 61);
+/// Cores que o usuário pode trocar nos ajustes (0xRRGGBB)
+static BG_COLOR: AtomicU32 = AtomicU32::new(0x08080A);
+static ACCENT_COLOR: AtomicU32 = AtomicU32::new(0xE8A33D);
+
+fn from_u32(v: u32) -> Color32 {
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+fn to_u32(c: [u8; 3]) -> u32 {
+    ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32
+}
+fn bg() -> Color32 {
+    from_u32(BG_COLOR.load(Ordering::Relaxed))
+}
+fn accent() -> Color32 {
+    from_u32(ACCENT_COLOR.load(Ordering::Relaxed))
+}
+/// Destaque com o mouse em cima
+fn accent_hot() -> Color32 {
+    accent().lerp_to_gamma(Color32::WHITE, 0.15)
+}
+/// Texto em cima da cor de destaque
+fn on_accent() -> Color32 {
+    let c = accent();
+    if 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32 > 120.0 { Color32::from_rgb(26, 18, 7) } else { Color32::WHITE }
+}
 const TEXT: Color32 = Color32::from_rgb(236, 233, 226);
 const DIM: Color32 = Color32::from_rgb(160, 158, 150);
 const FAINT: Color32 = Color32::from_rgb(105, 104, 98);
@@ -295,14 +320,34 @@ struct App {
     pending_click: Option<Instant>,
     last_title: String,
     first_frame_seen: bool,
+    /// tela de ajustes aberta (qual aba) e onde ela está
+    panel: Option<panel::Tab>,
+    panel_rect: Option<Rect>,
+    /// ajustes já aplicados ao player: compara para saber o que mudou
+    applied: Option<Settings>,
+    /// quanto a legenda está levantada agora (pixels do arquivo)
+    sub_margin: i32,
+    dirty_at: Option<Instant>,
+    restart_at: Option<Instant>,
+    /// ação esperando a tecla nova
+    rebinding: Option<keys::Action>,
+    /// controles por cima do vídeo há pouco (a leitura da tela pode estar um quadro atrasada)
+    covered: Vec<(Rect, Instant)>,
+    /// parte da altura da imagem escondida embaixo pelo zoom
+    hidden_below: f32,
+    paused_by_focus: bool,
+    want_fullscreen: bool,
     logo: Option<TextureHandle>,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, incoming: std::sync::mpsc::Receiver<Vec<String>>) -> App {
-        setup_style(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let settings = Settings::load();
+        ACCENT_COLOR.store(to_u32(settings.look.accent), Ordering::Relaxed);
+        BG_COLOR.store(to_u32(settings.look.background), Ordering::Relaxed);
+        setup_style(&cc.egui_ctx);
+        cc.egui_ctx.set_zoom_factor(settings.look.scale);
         // modo direto: o VLC desenha numa janela filha, como no VLC normal (fluido e com as cores certas)
         let native = if settings.video_mode == "compativel" || std::env::var_os("LAMPIAO_COMPAT").is_some() {
             None
@@ -379,6 +424,17 @@ impl App {
             pending_click: None,
             last_title: String::new(),
             first_frame_seen: false,
+            panel: std::env::var("LAMPIAO_PAINEL").ok().and_then(|v| panel::Tab::ALL.get(v.parse::<usize>().ok()?).copied()),
+            panel_rect: None,
+            applied: None,
+            sub_margin: 0,
+            dirty_at: None,
+            restart_at: None,
+            rebinding: None,
+            covered: Vec::new(),
+            hidden_below: 0.0,
+            paused_by_focus: false,
+            want_fullscreen: false,
             logo: None,
         }
     }
@@ -447,7 +503,7 @@ impl App {
         }
         let Some(entry) = self.list.get(i).cloned() else { return };
         self.index = i;
-        let saved = self.settings.positions.get(&entry.key).copied().unwrap_or(0);
+        let saved = if self.settings.play.resume { self.settings.positions.get(&entry.key).copied().unwrap_or(0) } else { 0 };
         let start = if start_ms >= 0 { start_ms } else { saved };
         let Some(p) = &self.player else { return };
         p.set_volume(self.settings.volume);
@@ -456,6 +512,8 @@ impl App {
         let hdr_name = (name.contains("hdr") || name.contains("2160p") || name.contains("uhd") || name.contains("dolby vision") || name.contains(".dv."))
             && !name.contains("sdr");
         p.set_hdr_hint(hdr_name);
+        p.set_languages(&self.settings.audio.language, &self.settings.subs.language);
+        p.set_sub_style(&self.settings.subs);
         match p.open(&entry.target, start) {
             Ok(()) => {
                 self.opened = true;
@@ -471,14 +529,18 @@ impl App {
                     sn.generation += 1;
                     sn.bars = (0.0, 0.0);
                 }
-                if self.crop_px.1 > 0 {
-                    p.set_sub_margin(0, false);
-                }
                 self.crop_px = (0, 0);
+                self.sub_margin = 0;
+                p.set_sub_margin(0);
+                p.set_picture(&self.settings.picture);
                 self.src_size = None;
-                self.rate = 1.0;
+                self.rate = self.settings.play.speed;
+                p.set_rate(self.rate);
                 self.sub_delay = 0;
                 self.audio_delay = 0;
+                if self.settings.play.start_fullscreen && !self.fullscreen {
+                    self.want_fullscreen = true;
+                }
                 if start > 15_000 && start_ms < 0 {
                     self.show_osd(format!("Continuando de {}  ·  Home volta ao início", fmt_time(start)));
                 }
@@ -546,6 +608,9 @@ impl App {
     }
 
     fn show_osd(&mut self, s: String) {
+        if !self.settings.look.notices {
+            return;
+        }
         self.osd = Some((s, Instant::now()));
     }
 
@@ -579,7 +644,7 @@ impl App {
     }
 
     fn set_volume(&mut self, v: i32) {
-        self.settings.volume = v.clamp(0, 150);
+        self.settings.volume = v.clamp(0, self.settings.audio.max_volume);
         self.settings.muted = false;
         if let Some(p) = &self.player {
             p.set_mute(false);
@@ -674,12 +739,23 @@ impl App {
                     }
                     // faixas pretas gravadas na imagem: corta no VLC para o ambient light ocupar esse espaço
                     // (a janela do vídeo é recortada para mostrar só a imagem; a legenda sobe para dentro dela)
-                    let bars = self.snap.lock().unwrap().bars;
+                    let bars = if self.settings.light.cut_bars { self.snap.lock().unwrap().bars } else { (0.0, 0.0) };
                     let want = ((bars.0 * h as f32).round() as u32, (bars.1 * h as f32).round() as u32);
-                    if want != self.crop_px && want.0 + want.1 < h / 2 {
+                    let crop = if want.0 + want.1 < h / 2 { want } else { (0, 0) };
+                    // a legenda sobe para dentro da parte visível, mais o que o usuário pediu
+                    let raise = if self.settings.subs.custom { self.settings.subs.raise } else { 0.0 } + self.hidden_below;
+                    let margin = crop.1 as i32 + (raise * h as f32).round() as i32;
+                    if margin != self.sub_margin {
                         // sem como subir a legenda, não esconde as faixas (a legenda pode estar nelas)
-                        self.crop_px = if want.1 == 0 || p.set_sub_margin(want.1 as i32, true) { want } else { (0, 0) };
-                        if std::env::var_os("LAMPIAO_DEBUG").is_some() { eprintln!("[faixas] fonte {}x{} faixas {:?}", w, h, want); }
+                        if p.set_sub_margin(margin) {
+                            self.sub_margin = margin;
+                            // um controle sendo arrastado não pode recriar o vídeo a cada passo
+                            let wait = if crop == self.crop_px { 500 } else { 0 };
+                            self.restart_at = Some(Instant::now() + Duration::from_millis(wait));
+                            self.crop_px = crop;
+                        }
+                    } else {
+                        self.crop_px = crop;
                     }
                     let h = h.saturating_sub(self.crop_px.0 + self.crop_px.1).max(1);
                     self.video_size = [w as usize, h as usize];
@@ -690,7 +766,9 @@ impl App {
             }
             let on = self.first_frame_seen && self.settings.ambient > 0.0 && self.state == State::Playing;
             self.snap_on.store(on, Ordering::Relaxed);
-            let sn = self.snap.lock().unwrap();
+            let mut sn = self.snap.lock().unwrap();
+            sn.every = 1.0 / self.settings.light.rate.clamp(2.0, 60.0);
+            sn.skip_subs = self.settings.light.skip_subs;
             (sn.amb.clone(), sn.serial)
         } else {
             let mut g = self.gpu.lock().unwrap();
@@ -711,14 +789,14 @@ impl App {
         };
         if serial != self.amb_serial && serial > 0 {
             self.amb_serial = serial;
-            self.light.push(&amb);
+            self.light.push(&amb, &self.settings.light);
             self.amb_moving = true;
         }
         let dt = self.amb_step.elapsed().as_secs_f32();
         // a janela pode redesenhar mais rápido que isso (mouse): a luz não precisa
-        if self.amb_moving && self.settings.ambient > 0.0 && dt >= 0.015 {
+        if self.amb_moving && self.settings.ambient > 0.0 && dt >= 0.012 {
             self.amb_step = Instant::now();
-            self.amb_moving = self.light.step(dt, self.settings.ambient_tau);
+            self.amb_moving = self.light.step(dt, self.settings.light.tau);
             let px = self.light.pixels().map(|c| Color32::from_rgb(c[0], c[1], c[2])).collect();
             let img = egui::ColorImage::new([AMB_W, AMB_H], px);
             match &mut self.amb_tex {
@@ -762,9 +840,23 @@ impl App {
             self.end_at = Some(Instant::now());
         }
         if let Some(at) = self.end_at {
-            if self.settings.auto_next && self.index + 1 < self.list.len() && at.elapsed() > Duration::from_secs(6) {
-                self.end_at = None;
-                self.next();
+            let more = self.index + 1 < self.list.len();
+            match self.settings.play.at_end {
+                AtEnd::Next if more && at.elapsed() > Duration::from_secs(self.settings.play.next_wait as u64) => {
+                    self.end_at = None;
+                    self.next();
+                }
+                AtEnd::Repeat => {
+                    self.end_at = None;
+                    let i = self.index;
+                    self.play_index(i, 0);
+                }
+                AtEnd::Close if !more => ctx.send_viewport_cmd(ViewportCommand::Close),
+                AtEnd::Close if at.elapsed() > Duration::from_secs(self.settings.play.next_wait as u64) => {
+                    self.end_at = None;
+                    self.next();
+                }
+                _ => {}
             }
         }
         if self.last_save.elapsed() > Duration::from_secs(5) {
@@ -786,17 +878,17 @@ impl App {
     // ---------------- teclado ----------------
 
     fn keys(&mut self, ctx: &egui::Context) {
-        let (pressed, mods, dropped) = ctx.input(|i| {
-            let keys: Vec<Key> = i
+        let (pressed, dropped) = ctx.input(|i| {
+            let keys: Vec<(Key, egui::Modifiers)> = i
                 .events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, .. } => Some(*key),
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
                     _ => None,
                 })
                 .collect();
             let dropped: Vec<PathBuf> = i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect();
-            (keys, i.modifiers, dropped)
+            (keys, dropped)
         });
         if !dropped.is_empty() {
             self.open_paths(dropped);
@@ -804,61 +896,189 @@ impl App {
         if !pressed.is_empty() {
             self.last_activity = Instant::now();
         }
-        for k in pressed {
-            match k {
-                Key::Space | Key::K => self.toggle_pause(),
-                Key::ArrowRight if mods.ctrl => self.seek_by(60_000),
-                Key::ArrowLeft if mods.ctrl => self.seek_by(-60_000),
-                Key::ArrowRight if mods.shift => self.seek_by(3_000),
-                Key::ArrowLeft if mods.shift => self.seek_by(-3_000),
-                Key::ArrowRight => self.seek_by(10_000),
-                Key::ArrowLeft => self.seek_by(-10_000),
-                Key::ArrowUp => self.set_volume(self.settings.volume + 5),
-                Key::ArrowDown => self.set_volume(self.settings.volume - 5),
-                Key::M => self.toggle_mute(),
-                Key::F | Key::F11 => self.toggle_fullscreen(ctx),
-                Key::Enter if mods.alt => self.toggle_fullscreen(ctx),
-                Key::Escape => {
-                    if self.menu.is_some() {
-                        self.menu = None;
-                    } else if self.end_at.is_some() {
-                        self.end_at = None;
-                    } else if self.fullscreen {
-                        self.toggle_fullscreen(ctx);
+        if let Some(a) = self.rebinding {
+            if let Some((k, m)) = pressed.first().copied() {
+                self.rebinding = None;
+                if k != Key::Escape {
+                    let c = keys::combo(k, m);
+                    if let Some(lost) = keys::assign(a, &c, &mut self.settings.keys) {
+                        self.show_osd(format!("{} era de “{}”, que ficou sem atalho", keys::pretty(&c), lost));
                     }
                 }
-                Key::N => self.next(),
-                Key::P => self.prev(),
-                Key::V => self.cycle_track(false),
-                Key::B => self.cycle_track(true),
-                Key::A => self.cycle_ambient(),
-                Key::Home => self.seek(0),
-                Key::O if mods.ctrl => self.open_dialog(),
-                Key::OpenBracket | Key::Minus => self.set_rate(self.rate - 0.1),
-                Key::CloseBracket | Key::Plus | Key::Equals => self.set_rate(self.rate + 0.1),
-                Key::Backspace => self.set_rate(1.0),
-                Key::G | Key::H => {
-                    self.sub_delay += if k == Key::H { 50 } else { -50 };
-                    if let Some(p) = &self.player {
-                        p.set_sub_delay_ms(self.sub_delay);
-                    }
-                    self.show_osd(format!("Atraso da legenda: {} ms", self.sub_delay));
+            }
+            return;
+        }
+        // digitando num campo dos ajustes
+        let typing = ctx.wants_keyboard_input();
+        for (k, m) in pressed {
+            if k == Key::Escape {
+                if self.panel.is_some() {
+                    self.panel = None;
+                } else if self.menu.is_some() {
+                    self.menu = None;
+                } else if self.end_at.is_some() {
+                    self.end_at = None;
+                } else if self.fullscreen {
+                    self.toggle_fullscreen(ctx);
                 }
-                Key::J => {
-                    self.audio_delay -= 50;
-                    if let Some(p) = &self.player {
-                        p.set_audio_delay_ms(self.audio_delay);
-                    }
-                    self.show_osd(format!("Atraso do áudio: {} ms", self.audio_delay));
+            } else if !typing {
+                if let Some(a) = keys::find(k, m, &self.settings.keys) {
+                    self.run(a, ctx);
                 }
-                Key::L => {
-                    self.audio_delay += 50;
-                    if let Some(p) = &self.player {
-                        p.set_audio_delay_ms(self.audio_delay);
-                    }
-                    self.show_osd(format!("Atraso do áudio: {} ms", self.audio_delay));
+            }
+        }
+    }
+
+    fn run(&mut self, a: keys::Action, ctx: &egui::Context) {
+        use keys::Action::*;
+        let [small, normal, big] = self.settings.play.jumps.map(|s| s as i64 * 1000);
+        let vol = self.settings.audio.volume_step;
+        match a {
+            PlayPause => self.toggle_pause(),
+            Forward => self.seek_by(normal),
+            Back => self.seek_by(-normal),
+            ForwardSmall => self.seek_by(small),
+            BackSmall => self.seek_by(-small),
+            ForwardBig => self.seek_by(big),
+            BackBig => self.seek_by(-big),
+            Start => self.seek(0),
+            Frame => {
+                if let Some(p) = &self.player {
+                    p.next_frame();
                 }
-                _ => {}
+            }
+            Next => self.next(),
+            Prev => self.prev(),
+            VolumeUp => self.set_volume(self.settings.volume + vol),
+            VolumeDown => self.set_volume(self.settings.volume - vol),
+            Mute => self.toggle_mute(),
+            CycleAudio => self.cycle_track(true),
+            CycleSubs => self.cycle_track(false),
+            AudioEarlier => self.shift_audio(-50),
+            AudioLater => self.shift_audio(50),
+            SubsEarlier => self.shift_subs(-50),
+            SubsLater => self.shift_subs(50),
+            Ambient => self.cycle_ambient(),
+            LightPreset => {
+                let i = self.settings.light.preset().map(|i| (i + 1) % LIGHT_PRESETS.len()).unwrap_or(0);
+                self.settings.light.apply_preset(i);
+                self.show_osd(format!("Ambient light: {}", LIGHT_PRESETS[i].0.to_lowercase()));
+            }
+            FillMode => {
+                let (f, name) = match self.settings.picture.fill {
+                    Fill::Fit => (Fill::Imax, "IMAX 1,90:1"),
+                    Fill::Imax => (Fill::Cover, "encher a tela"),
+                    Fill::Cover => (Fill::Fit, "inteira"),
+                };
+                self.settings.picture.fill = f;
+                self.show_osd(format!("Imagem: {}", name));
+            }
+            Fullscreen => self.toggle_fullscreen(ctx),
+            Faster => self.set_rate(self.rate + 0.1),
+            Slower => self.set_rate(self.rate - 0.1),
+            NormalSpeed => self.set_rate(1.0),
+            Open => self.open_dialog(),
+            Settings => self.toggle_panel(),
+        }
+    }
+
+    fn shift_subs(&mut self, ms: i64) {
+        self.sub_delay += ms;
+        if let Some(p) = &self.player {
+            p.set_sub_delay_ms(self.sub_delay);
+        }
+        self.show_osd(format!("Atraso da legenda: {} ms", self.sub_delay));
+    }
+
+    fn shift_audio(&mut self, ms: i64) {
+        self.audio_delay += ms;
+        if let Some(p) = &self.player {
+            p.set_audio_delay_ms(self.audio_delay);
+        }
+        self.show_osd(format!("Atraso do áudio: {} ms", self.audio_delay));
+    }
+
+    fn toggle_panel(&mut self) {
+        self.menu = None;
+        self.rebinding = None;
+        self.panel = if self.panel.is_some() { None } else { Some(panel::Tab::Light) };
+    }
+
+    /// Aplica o que mudou nos ajustes, venha do painel, de um menu ou de um atalho
+    fn apply_settings(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.player.clone() else { return };
+        let s = self.settings.clone();
+        let old = self.applied.take();
+        let changed = |f: fn(&Settings) -> String| old.as_ref().is_none_or(|o| f(o) != f(&s));
+        if changed(|s| format!("{:?}", s.light)) {
+            p.set_light_rate(s.light.rate);
+            self.light.retarget(&s.light);
+            self.amb_moving = true;
+        }
+        if changed(|s| format!("{:?}", s.picture)) {
+            p.set_picture(&s.picture);
+        }
+        if changed(|s| format!("{:?}{:?}{}{}", s.audio.bands, s.audio.preamp, s.audio.eq, s.audio.night)) {
+            p.set_sound(&s.audio);
+        }
+        if changed(|s| format!("{}{}", s.audio.language, s.subs.language)) {
+            p.set_languages(&s.audio.language, &s.subs.language);
+        }
+        // altura da legenda é tratada junto com as faixas pretas
+        if changed(|s| format!("{}", s.audio.max_volume)) && s.volume > s.audio.max_volume {
+            self.set_volume(s.audio.max_volume);
+        }
+        let style = |s: &Settings| {
+            let c = if s.subs.custom { s.subs.clone() } else { Default::default() };
+            format!("{} {:?} {} {} {}", c.scale, c.color, c.bold, c.outline, c.background)
+        };
+        if changed(style) {
+            p.set_sub_style(&s.subs);
+            if old.is_some() {
+                self.restart_at = Some(Instant::now() + Duration::from_millis(500));
+            }
+        }
+        if changed(|s| format!("{:?}{:?}", s.look.accent, s.look.background)) {
+            ACCENT_COLOR.store(to_u32(s.look.accent), Ordering::Relaxed);
+            BG_COLOR.store(to_u32(s.look.background), Ordering::Relaxed);
+            style_visuals(ctx);
+        }
+        // a escala só muda depois de soltar o controle, senão ele foge do mouse
+        if (ctx.zoom_factor() - s.look.scale).abs() > 0.001 && !ctx.input(|i| i.pointer.any_down()) {
+            ctx.set_zoom_factor(s.look.scale);
+        }
+        if changed(|s| s.look.on_top.to_string()) && (old.is_some() || s.look.on_top) {
+            let level = if s.look.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+        }
+        if old.as_ref().is_some_and(|o| *o != s) {
+            self.dirty_at = Some(Instant::now());
+        }
+        let pause_unfocused = s.play.pause_unfocused;
+        self.applied = Some(s);
+        if self.dirty_at.is_some_and(|t| t.elapsed() > Duration::from_millis(700)) {
+            self.dirty_at = None;
+            self.settings.save();
+        }
+        if self.restart_at.is_some_and(|t| Instant::now() >= t) && self.first_frame_seen {
+            self.restart_at = None;
+            if self.native.is_some() || self.opened {
+                p.restart_video();
+            }
+        }
+        if self.dirty_at.is_some() || self.restart_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if std::mem::take(&mut self.want_fullscreen) && !self.fullscreen {
+            self.toggle_fullscreen(ctx);
+        }
+        if pause_unfocused {
+            let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+            if !focused && self.state == State::Playing {
+                self.paused_by_focus = true;
+                p.set_pause(true);
+            } else if focused && std::mem::take(&mut self.paused_by_focus) {
+                p.set_pause(false);
             }
         }
     }
@@ -886,6 +1106,23 @@ fn fit(area: Rect, size: [usize; 2]) -> Rect {
     Rect::from_center_size(area.center(), vec2(w, h))
 }
 
+/// Onde fica a imagem inteira e a parte dela que aparece
+fn frame_rects(area: Rect, size: [usize; 2], fill: Fill, zoom: f32) -> (Rect, Rect) {
+    let whole = fit(area, size);
+    let shown = match fill {
+        Fill::Fit => whole,
+        // quadro mais alto que a imagem: as laterais é que saem
+        Fill::Imax if whole.width() / whole.height() > 1.9 => fit(area, [1900, 1000]),
+        Fill::Imax => whole,
+        Fill::Cover => area,
+    };
+    let k = (shown.width() / whole.width()).max(shown.height() / whole.height()).max(1.0) * zoom.clamp(1.0, 3.0);
+    let img = Rect::from_center_size(area.center(), whole.size() * k);
+    let vis = img.intersect(if zoom > 1.0 { area } else { shown });
+    // diferença de arredondamento não é zoom
+    if (img.width() - vis.width()).abs() < 0.5 && (img.height() - vis.height()).abs() < 0.5 { (img, img) } else { (img, vis) }
+}
+
 /// Gradiente vertical entre duas cores (para as barras de cima e de baixo)
 fn vgradient(p: &egui::Painter, r: Rect, top: Color32, bottom: Color32) {
     let mut m = Mesh::default();
@@ -900,11 +1137,11 @@ fn vgradient(p: &egui::Painter, r: Rect, top: Color32, bottom: Color32) {
 
 /// Malha com a miniatura do quadro esticada além do vídeo; a transparência
 /// cai suavemente conforme se afasta da borda do vídeo.
-fn glow_mesh(tex: egui::TextureId, video: Rect, spread: f32, strength: f32) -> Shape {
-    let outer = Rect::from_center_size(video.center(), video.size() * spread);
-    let (nx, ny) = (28usize, 18usize);
+fn glow_mesh(tex: egui::TextureId, video: Rect, reach: f32, falloff: f32, strength: f32) -> Shape {
+    let reach = reach.max(1.0);
+    let outer = video.expand(reach);
+    let (nx, ny) = (56usize, 36usize);
     let mut m = Mesh::with_texture(tex);
-    let reach = ((outer.width() - video.width()) / 2.0).max(1.0);
     for j in 0..=ny {
         for i in 0..=nx {
             let u = i as f32 / nx as f32;
@@ -915,7 +1152,7 @@ fn glow_mesh(tex: egui::TextureId, video: Rect, spread: f32, strength: f32) -> S
             let dy = (video.top() - pos.y).max(pos.y - video.bottom()).max(0.0);
             let d = ((dx * dx + dy * dy).sqrt() / reach).min(1.0);
             let k = 1.0 - d * d * (3.0 - 2.0 * d);
-            let a = (strength * k.powf(1.6)).clamp(0.0, 1.0);
+            let a = (strength * k.powf(falloff)).clamp(0.0, 1.0);
             // a textura cobre só a área do vídeo; fora dela repete a borda (clamp)
             let tu = ((pos.x - video.left()) / video.width()).clamp(0.0, 1.0);
             let tv = ((pos.y - video.top()) / video.height()).clamp(0.0, 1.0);
@@ -948,22 +1185,25 @@ impl eframe::App for App {
         self.pull_frames(ctx);
         self.poll(ctx);
         self.keys(ctx);
+        self.apply_settings(ctx);
 
         let moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_down());
         if moved {
             self.last_activity = Instant::now();
         }
         let playing = matches!(self.state, State::Playing);
-        let idle = playing && self.menu.is_none() && self.seek_drag.is_none() && self.last_activity.elapsed() > Duration::from_millis(2600);
-        ctx.set_cursor_icon(if idle { egui::CursorIcon::None } else { egui::CursorIcon::Default });
+        let idle = playing && self.menu.is_none() && self.seek_drag.is_none() && self.last_activity.elapsed() > Duration::from_secs_f32(self.settings.look.hide_after);
+        ctx.set_cursor_icon(if idle && self.panel.is_none() { egui::CursorIcon::None } else { egui::CursorIcon::Default });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG))
+            .frame(egui::Frame::new().fill(bg()))
             .show(ctx, |ui| self.draw(ui, ctx, idle));
 
         // animações (brilho trocando, barra sumindo)
         if self.amb_moving || !idle || self.osd.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            // luz rápida precisa de mais quadros para não parecer travada
+            let ms = if self.amb_moving && self.settings.light.tau < 0.3 { 16 } else { 33 };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -985,20 +1225,29 @@ impl App {
         let show_amb = ambient > 0.0 && self.first_frame_seen;
 
         // área do vídeo, com margem para o brilho aparecer
-        let pad = if show_amb && !self.fullscreen { (full.width().min(full.height()) * 0.075).clamp(26.0, 90.0) } else { 0.0 };
-        let area = Rect::from_min_max(pos2(full.left() + pad, full.top() + pad + if pad > 0.0 { 10.0 } else { 0.0 }), pos2(full.right() - pad, full.bottom() - pad));
-        let vrect = fit(area, self.video_size);
+        let lc = &self.settings.light;
+        let pad = match (show_amb, self.fullscreen) {
+            (false, _) => 0.0,
+            (_, true) => full.width().min(full.height()) * lc.pad_full,
+            (_, false) => full.width().min(full.height()) * lc.pad_window,
+        };
+        let area = Rect::from_min_max(pos2(full.left() + pad, full.top() + pad + if pad > 20.0 && !self.fullscreen { 10.0 } else { 0.0 }), pos2(full.right() - pad, full.bottom() - pad));
+        // `img` é a imagem inteira; `vrect` é a parte que aparece (menor quando há zoom)
+        let (img, vrect) = frame_rects(area, self.video_size, self.settings.picture.fill, self.settings.picture.zoom);
+        // espera o controle do zoom ser solto: mexer na legenda recria o vídeo
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.hidden_below = ((img.bottom() - vrect.bottom()) / img.height().max(1.0)).max(0.0);
+        }
 
         // ---- ambient light ----
         if show_amb {
-            let spread = 1.0 + (0.42 * (full.width() / vrect.width().max(1.0))).min(0.55);
             if let Some(t) = self.amb_tex.as_ref().filter(|_| self.light.has_light()) {
-                painter.add(glow_mesh(t.id(), vrect, spread, ambient));
+                painter.add(glow_mesh(t.id(), vrect, lc.reach * full.width(), lc.falloff, ambient));
             }
         }
 
         self.chrome.clear();
-        let radius = if pad > 0.0 { 12.0 } else { 0.0 };
+        let radius = if pad > 4.0 { self.settings.picture.radius } else { 0.0 };
         let chrome_alpha = ctx.animate_value_with_time(Id::new("chrome"), if idle { 0.0 } else { 1.0 }, 0.22);
         let native_on = self.native.is_some() && self.opened && self.first_frame_seen && self.state != State::Error;
         if native_on && chrome_alpha > 0.01 {
@@ -1046,7 +1295,7 @@ impl App {
                     r.draw(gl, [vp.width_px as f32, vp.height_px as f32], radius * ppp, g.hdr);
                 }
             });
-            painter.add(egui::PaintCallback { rect: vrect, callback: Arc::new(cb) });
+            painter.with_clip_rect(vrect).add(egui::PaintCallback { rect: img, callback: Arc::new(cb) });
         }
 
         // ---- cliques no vídeo ----
@@ -1065,14 +1314,23 @@ impl App {
         if let Some(at) = self.pending_click {
             if at.elapsed() > Duration::from_millis(230) {
                 self.pending_click = None;
-                self.toggle_pause();
+                if self.settings.play.click_pauses {
+                    self.toggle_pause();
+                }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
         }
         let scroll = ctx.input(|i| i.raw_scroll_delta.y);
         if resp.hovered() && scroll != 0.0 && self.menu.is_none() {
-            self.set_volume(self.settings.volume + if scroll > 0.0 { 5 } else { -5 });
+            let up = scroll > 0.0;
+            let step = self.settings.audio.volume_step;
+            let jump = self.settings.play.jumps[0] as i64 * 1000;
+            match self.settings.play.wheel {
+                Wheel::Volume => self.set_volume(self.settings.volume + if up { step } else { -step }),
+                Wheel::Seek => self.seek_by(if up { jump } else { -jump }),
+                Wheel::Nothing => {}
+            }
         }
 
         // ---- tela vazia ----
@@ -1109,6 +1367,7 @@ impl App {
         self.draw_osd(&painter, full, ctx);
         self.draw_end_card(ui, full);
         self.draw_menu(ctx, full);
+        self.draw_panel(ctx, full);
 
         // ---- janela do vídeo (modo direto) ----
         if self.native.is_some() && !native_on {
@@ -1122,14 +1381,15 @@ impl App {
                 // janela do tamanho do quadro inteiro (com as faixas pretas do arquivo), recortada na imagem
                 let (bt, bb) = match self.src_size {
                     Some((_, sh)) if self.crop_px.0 + self.crop_px.1 > 0 => {
-                        let k = vrect.height() / (sh - self.crop_px.0 - self.crop_px.1).max(1) as f32;
+                        let k = img.height() / (sh - self.crop_px.0 - self.crop_px.1).max(1) as f32;
                         (self.crop_px.0 as f32 * k, self.crop_px.1 as f32 * k)
                     }
                     _ => (0.0, 0.0),
                 };
                 let (x0, y0) = (px(vrect.left()), px(vrect.top()));
                 let (x1, y1) = (px(vrect.right()), px(vrect.bottom()));
-                let (ft, fb) = (px(vrect.top() - bt), px(vrect.bottom() + bb));
+                let (fl, fr) = (px(img.left()), px(img.right()));
+                let (ft, fb) = (px(img.top() - bt), px(img.bottom() + bb));
                 let holes: Vec<(i32, i32, i32, i32)> = self
                     .chrome
                     .iter()
@@ -1137,28 +1397,36 @@ impl App {
                     .filter(|r| r.is_positive())
                     .map(|r| (px(r.left()) - x0, px(r.top()) - y0, px(r.width()).max(1), px(r.height()).max(1)))
                     .collect();
-                // área que o ambient light lê: o quadro inteiro até decidir as faixas, depois só a imagem,
-                // sem as barras do app que estiverem por cima
+                // área que o ambient light lê: o quadro inteiro até decidir as faixas, depois só a imagem
                 {
-                    let decided = self.crop_px.0 + self.crop_px.1 > 0;
-                    let mut cap = if decided { vrect } else { Rect::from_min_max(pos2(vrect.left(), vrect.top() - bt), pos2(vrect.right(), vrect.bottom() + bb)) };
-                    for r in &self.chrome {
-                        let r = r.intersect(cap);
-                        if r.is_positive() && r.width() > cap.width() * 0.6 {
-                            if r.center().y < cap.center().y {
-                                cap.min.y = cap.min.y.max(r.max.y);
-                            } else {
-                                cap.max.y = cap.max.y.min(r.min.y);
-                            }
+                    let whole = self.crop_px.0 + self.crop_px.1 == 0 && img == vrect;
+                    let cap = if whole { Rect::from_min_max(pos2(vrect.left(), vrect.top() - bt), pos2(vrect.right(), vrect.bottom() + bb)) } else { vrect };
+                    let now = Instant::now();
+                    self.covered.retain(|c| now.duration_since(c.1) < Duration::from_millis(150));
+                    for r in self.chrome.iter().map(|r| r.intersect(cap)).filter(|r| r.is_positive()) {
+                        match self.covered.iter_mut().find(|c| c.0 == r) {
+                            Some(c) => c.1 = now,
+                            None => self.covered.push((r, now)),
                         }
                     }
+                    let covers = self
+                        .covered
+                        .iter()
+                        .map(|(r, _)| {
+                            let (w, h) = (cap.width().max(1.0), cap.height().max(1.0));
+                            [(r.left() - cap.left()) / w, (r.top() - cap.top()) / h, (r.right() - cap.left()) / w, (r.bottom() - cap.top()) / h]
+                        })
+                        .collect();
                     let inner = ctx.input(|i| i.viewport().inner_rect);
-                    self.snap.lock().unwrap().screen_rect = inner.filter(|_| cap.height() > 8.0).map(|inner| {
+                    let mut sn = self.snap.lock().unwrap();
+                    sn.covers = covers;
+                    sn.zoomed = img != vrect;
+                    sn.screen_rect = inner.filter(|_| cap.height() > 8.0).map(|inner| {
                         (px(inner.left() + cap.left()), px(inner.top() + cap.top()), px(cap.width()), px(cap.height()))
                     });
                 }
-                let holes: Vec<_> = holes.into_iter().map(|(x, y, w, h)| (x, y + (y0 - ft), w, h)).collect();
-                nw.place(x0, ft, x1 - x0, fb - ft, (0, y0 - ft, x1 - x0, y1 - y0), px(radius), &holes);
+                let holes: Vec<_> = holes.into_iter().map(|(x, y, w, h)| (x + (x0 - fl), y + (y0 - ft), w, h)).collect();
+                nw.place(fl, ft, fr - fl, fb - ft, (x0 - fl, y0 - ft, x1 - x0, y1 - y0), px(radius), &holes);
             }
         }
     }
@@ -1173,7 +1441,7 @@ impl App {
         let (inner, focused, egui_has) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().focused.unwrap_or(true), i.pointer.hover_pos().is_some()));
         let Some(inner) = inner else { return (false, false) };
         let local = pos2(cx as f32 / ppp - inner.left(), cy as f32 / ppp - inner.top());
-        let over = vrect.contains(local) && !self.chrome.iter().any(|r| r.contains(local));
+        let over = vrect.contains(local) && !self.chrome.iter().any(|r| r.contains(local)) && !self.panel_rect.is_some_and(|r| r.contains(local));
         let was = self.raw_down;
         self.raw_down = down;
         if over && focused {
@@ -1212,10 +1480,10 @@ impl App {
         p.text(c + vec2(0.0, 100.0), Align2::CENTER_CENTER, "Arraste um vídeo para cá ou abra um arquivo", FontId::proportional(14.0), DIM);
         let br = Rect::from_center_size(c + vec2(0.0, 148.0), vec2(170.0, 38.0));
         let r = ui.interact(br, Id::new("open-empty"), Sense::click());
-        let fill = if r.hovered() { Color32::from_rgb(240, 176, 79) } else { ACCENT };
+        let fill = if r.hovered() { accent_hot() } else { accent() };
         p.rect_filled(br, 8.0, fill);
-        icons::paint(p, Rect::from_center_size(br.left_center() + vec2(26.0, 0.0), vec2(18.0, 18.0)), Icon::Open, Color32::from_rgb(26, 18, 7));
-        p.text(br.center() + vec2(12.0, 0.0), Align2::CENTER_CENTER, "Abrir arquivo", FontId::proportional(14.0), Color32::from_rgb(26, 18, 7));
+        icons::paint(p, Rect::from_center_size(br.left_center() + vec2(26.0, 0.0), vec2(18.0, 18.0)), Icon::Open, on_accent());
+        p.text(br.center() + vec2(12.0, 0.0), Align2::CENTER_CENTER, "Abrir arquivo", FontId::proportional(14.0), on_accent());
         p.text(c + vec2(0.0, 196.0), Align2::CENTER_CENTER, "Ctrl+O", FontId::monospace(11.5), FAINT);
         if r.clicked() {
             self.open_dialog();
@@ -1226,7 +1494,7 @@ impl App {
         let p = ui.painter();
         let bar = Rect::from_min_size(full.min, vec2(full.width(), 76.0));
         vgradient(p, bar, with_alpha(Color32::BLACK, 0.62 * alpha), Color32::TRANSPARENT);
-        let Some(e) = self.current().cloned() else { return };
+        let Some(e) = self.current().cloned().filter(|_| self.settings.look.show_title) else { return };
         p.text(pos2(full.left() + 22.0, full.top() + 24.0), Align2::LEFT_CENTER, &e.title, FontId::proportional(15.0), with_alpha(TEXT, alpha));
         if self.list.len() > 1 {
             p.text(
@@ -1245,7 +1513,7 @@ impl App {
         if r.hovered() {
             p.rect_filled(rect, 7.0, with_alpha(Color32::WHITE, 0.10 * alpha));
         }
-        let col = if on { ACCENT } else if r.hovered() { Color32::WHITE } else { with_alpha(Color32::from_rgb(225, 222, 215), 1.0) };
+        let col = if on { accent() } else if r.hovered() { Color32::WHITE } else { with_alpha(Color32::from_rgb(225, 222, 215), 1.0) };
         icons::paint(p, rect.shrink(rect.width() * 0.2), icon, with_alpha(col, alpha));
         r
     }
@@ -1276,9 +1544,9 @@ impl App {
         let p = ui.painter();
         p.rect_filled(track, th / 2.0, with_alpha(Color32::WHITE, 0.18 * alpha));
         let done = Rect::from_min_max(track.min, pos2(track.left() + track.width() * played.clamp(0.0, 1.0), track.bottom()));
-        p.rect_filled(done, th / 2.0, with_alpha(ACCENT, alpha));
+        p.rect_filled(done, th / 2.0, with_alpha(accent(), alpha));
         if hot {
-            p.circle_filled(pos2(done.right(), track.center().y), 7.0, with_alpha(ACCENT, alpha));
+            p.circle_filled(pos2(done.right(), track.center().y), 7.0, with_alpha(accent(), alpha));
             if let Some(hp) = resp.hover_pos() {
                 let t = (frac_at(hp.x) * len) as i64;
                 let label = fmt_time(t);
@@ -1305,11 +1573,11 @@ impl App {
         }
         let r = slot(36.0);
         if self.icon_button(ui, r, Icon::Back10, "back10", false, alpha).clicked() {
-            self.seek_by(-10_000);
+            self.seek_by(self.settings.play.jumps[1] as i64 * -1000);
         }
         let r = slot(36.0);
         if self.icon_button(ui, r, Icon::Fwd10, "fwd10", false, alpha).clicked() {
-            self.seek_by(10_000);
+            self.seek_by(self.settings.play.jumps[1] as i64 * 1000);
         }
         if self.list.len() > 1 {
             let r = slot(36.0);
@@ -1340,6 +1608,7 @@ impl App {
         if vr.clicked() {
             self.toggle_mute();
         }
+        let vmax = self.settings.audio.max_volume as f32;
         let vol_area = Rect::from_center_size(pos2(x + 50.0, y), vec2(100.0, 24.0));
         let hover_vol = ui.rect_contains_pointer(vol_area.union(r));
         let show_w = ctx.animate_bool_with_time(Id::new("volw"), hover_vol || vr.hovered(), 0.18);
@@ -1349,7 +1618,7 @@ impl App {
             if let Some(pos) = vresp.interact_pointer_pos() {
                 if vresp.is_pointer_button_down_on() {
                     let f = ((pos.x - vrect.left()) / 88.0).clamp(0.0, 1.0);
-                    let v = (f * 150.0).round() as i32;
+                    let v = (f * vmax).round() as i32;
                     if v != self.settings.volume {
                         self.set_volume(v);
                     }
@@ -1357,15 +1626,19 @@ impl App {
             }
             let p = ui.painter();
             p.rect_filled(vrect, 2.0, with_alpha(Color32::WHITE, 0.2 * alpha * show_w));
-            let level = if self.settings.muted { 0.0 } else { self.settings.volume as f32 / 150.0 };
+            let level = if self.settings.muted { 0.0 } else { self.settings.volume as f32 / vmax };
             let lv = Rect::from_min_size(vrect.min, vec2(vrect.width() * level, 4.0));
             p.rect_filled(lv, 2.0, with_alpha(Color32::WHITE, alpha * show_w));
             // marca do 100%
-            let m = vrect.left() + vrect.width() * (100.0 / 150.0);
+            let m = vrect.left() + vrect.width() * (100.0 / vmax);
             p.line_segment([pos2(m, y - 6.0), pos2(m, y + 2.0)], Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 0.35 * alpha * show_w)));
             x += 96.0 * show_w;
         }
-        let tt = format!("{}  /  {}", fmt_time(self.time_ms), fmt_time(self.length_ms));
+        let tt = if self.settings.look.show_remaining {
+            format!("{}  /  −{}", fmt_time(self.time_ms), fmt_time(self.length_ms - self.time_ms))
+        } else {
+            format!("{}  /  {}", fmt_time(self.time_ms), fmt_time(self.length_ms))
+        };
         ui.painter().text(pos2(x + 8.0, y), Align2::LEFT_CENTER, tt, FontId::monospace(12.5), with_alpha(TEXT, alpha));
 
         // direita
@@ -1379,6 +1652,10 @@ impl App {
         if self.icon_button(ui, r, if self.fullscreen { Icon::Windowed } else { Icon::Fullscreen }, "fs", false, alpha).clicked() {
             self.toggle_fullscreen(ctx);
         }
+        let r = rslot(36.0);
+        if self.icon_button(ui, r, Icon::Settings, "settings", self.panel.is_some(), alpha).on_hover_text("Ajustes").clicked() {
+            self.toggle_panel();
+        }
         let menus = [
             (Icon::Glow, Menu::Ambient, self.settings.ambient > 0.0),
             (Icon::Speed, Menu::Speed, (self.rate - 1.0).abs() > 0.01),
@@ -1389,6 +1666,7 @@ impl App {
             let r = rslot(36.0);
             if self.icon_button(ui, r, icon, &format!("menu{:?}", icon), on || self.menu == Some(m), alpha).clicked() {
                 self.menu = if self.menu == Some(m) { None } else { Some(m) };
+                self.panel = None;
             }
         }
         if self.list.len() > 1 {
@@ -1423,13 +1701,14 @@ impl App {
     fn draw_end_card(&mut self, ui: &mut egui::Ui, full: Rect) {
         let Some(at) = self.end_at else { return };
         let Some(next) = self.list.get(self.index + 1).cloned() else { return };
-        let left = 6.0 - at.elapsed().as_secs_f32();
+        let auto = matches!(self.settings.play.at_end, AtEnd::Next | AtEnd::Close);
+        let left = self.settings.play.next_wait as f32 - at.elapsed().as_secs_f32();
         let card = Rect::from_min_size(pos2(full.right() - 380.0, full.bottom() - 260.0), vec2(350.0, 128.0));
         self.chrome.push(card);
         let p = ui.painter();
         p.rect_filled(card, 12.0, Color32::from_rgba_unmultiplied(26, 27, 31, 240));
         p.rect_stroke(card, 12.0, Stroke::new(1.0_f32, Color32::from_rgb(48, 50, 56)), egui::StrokeKind::Inside);
-        let label = if self.settings.auto_next { format!("Próximo em {}s", left.ceil().max(0.0)) } else { "Próximo".into() };
+        let label = if auto { format!("Próximo em {}s", left.ceil().max(0.0)) } else { "Próximo".into() };
         p.text(card.min + vec2(18.0, 24.0), Align2::LEFT_CENTER, label, FontId::proportional(12.0), DIM);
         let galley = p.layout(next.title.clone(), FontId::proportional(14.5), TEXT, card.width() - 36.0);
         p.galley(card.min + vec2(18.0, 38.0), galley, TEXT);
@@ -1438,8 +1717,8 @@ impl App {
         let r1 = ui.interact(b1, Id::new("endnext"), Sense::click());
         let r2 = ui.interact(b2, Id::new("endstay"), Sense::click());
         let p = ui.painter();
-        p.rect_filled(b1, 7.0, if r1.hovered() { Color32::from_rgb(240, 176, 79) } else { ACCENT });
-        p.text(b1.center(), Align2::CENTER_CENTER, "Assistir agora", FontId::proportional(13.0), Color32::from_rgb(26, 18, 7));
+        p.rect_filled(b1, 7.0, if r1.hovered() { accent_hot() } else { accent() });
+        p.text(b1.center(), Align2::CENTER_CENTER, "Assistir agora", FontId::proportional(13.0), on_accent());
         if r2.hovered() {
             p.rect_filled(b2, 7.0, with_alpha(Color32::WHITE, 0.08));
         }
@@ -1517,23 +1796,10 @@ impl App {
                         (name.to_string(), (self.settings.ambient - l).abs() < 0.05, Box::new(move |a: &mut App| a.set_ambient(l)) as Box<dyn FnOnce(&mut App)>)
                     })
                     .collect();
-                for (tau, name) in config::AMBIENT_SPEEDS {
-                    v.push((format!("Movimento {}", name), (self.settings.ambient_tau - tau).abs() < 0.05, Box::new(move |a: &mut App| {
-                        a.settings.ambient_tau = tau;
-                        a.settings.save();
-                    }) as Box<dyn FnOnce(&mut App)>));
+                for (i, p) in LIGHT_PRESETS.iter().enumerate() {
+                    v.push((format!("Modo {}", p.0.to_lowercase()), self.settings.light.preset() == Some(i), Box::new(move |a: &mut App| a.settings.light.apply_preset(i)) as Box<dyn FnOnce(&mut App)>));
                 }
-                let compat = self.settings.video_mode == "compativel";
-                for (mode, name) in [("janela", "Vídeo direto (recomendado)"), ("compativel", "Vídeo modo compatível")] {
-                    let on = (mode == "compativel") == compat;
-                    v.push((name.to_string(), on, Box::new(move |a: &mut App| {
-                        if a.settings.video_mode != mode {
-                            a.settings.video_mode = mode.into();
-                            a.settings.save();
-                            a.show_osd("Vale na próxima vez que abrir o Lampião".into());
-                        }
-                    }) as Box<dyn FnOnce(&mut App)>));
-                }
+                v.push(("Todos os ajustes…".into(), false, Box::new(|a: &mut App| a.panel = Some(panel::Tab::Light))));
                 ("Ambient light", v)
             }
             Menu::List => {
@@ -1574,10 +1840,10 @@ impl App {
                         }
                         if sel {
                             let c = r.left_center() + vec2(14.0, 0.0);
-                            p.line_segment([c + vec2(-5.0, 0.0), c + vec2(-1.5, 3.5)], Stroke::new(1.8_f32, ACCENT));
-                            p.line_segment([c + vec2(-1.5, 3.5), c + vec2(5.0, -4.0)], Stroke::new(1.8_f32, ACCENT));
+                            p.line_segment([c + vec2(-5.0, 0.0), c + vec2(-1.5, 3.5)], Stroke::new(1.8_f32, accent()));
+                            p.line_segment([c + vec2(-1.5, 3.5), c + vec2(5.0, -4.0)], Stroke::new(1.8_f32, accent()));
                         }
-                        let galley = p.layout(label, FontId::proportional(13.5), if sel { ACCENT } else { TEXT }, r.width() - 40.0);
+                        let galley = p.layout(label, FontId::proportional(13.5), if sel { accent() } else { TEXT }, r.width() - 40.0);
                         let gy = r.center().y - galley.size().y.min(row_h) / 2.0;
                         p.with_clip_rect(r).galley(pos2(r.left() + 30.0, gy), galley, TEXT);
                         if resp.clicked() {
@@ -1608,6 +1874,13 @@ struct Snap {
     generation: u64,
     /// onde o vídeo aparece na tela (pixels físicos): o ambient light lê dali
     screen_rect: Option<(i32, i32, i32, i32)>,
+    /// controles por cima dessa área
+    covers: Vec<ambient::Cover>,
+    zoomed: bool,
+    /// intervalo pedido entre leituras (s) e quantas por segundo estão saindo de verdade
+    every: f32,
+    measured: f32,
+    skip_subs: bool,
 }
 
 /// Linhas pretas em cima e embaixo de uma miniatura RGBA (faixas gravadas no arquivo)
@@ -1640,10 +1913,15 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBo
         let mut serial = 0u64;
         let mut generation = u64::MAX;
         // faixas: precisa ver a mesma medida algumas vezes; depois só diminui (cena clara mostra a imagem inteira)
-        let mut cand: Option<((usize, usize), u32)> = None;
+        let mut cand: Option<((usize, usize), Instant)> = None;
         let mut best: Option<(f32, f32)> = None;
+        let mut cost = Duration::ZERO;
+        let mut last = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_millis(220));
+            let every = Duration::from_secs_f32(out.lock().unwrap().every.clamp(0.016, 0.5));
+            // nunca passa da metade do tempo lendo: num PC lento a leitura cai, o vídeo não
+            std::thread::sleep(every.saturating_sub(cost).max(cost));
+            let began = Instant::now();
             let Some(p) = player.upgrade() else { break };
             let g = out.lock().unwrap().generation;
             if g != generation {
@@ -1655,7 +1933,10 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBo
                 continue;
             }
             // lê a tela (Windows); a foto do VLC fica de reserva, porque faz a legenda piscar
-            let rect = out.lock().unwrap().screen_rect;
+            let (rect, covers, zoomed, skip_subs) = {
+                let o = out.lock().unwrap();
+                (o.screen_rect, o.covers.clone(), o.zoomed, o.skip_subs)
+            };
             let mut from_screen = true;
             let shot = match rect.and_then(|r| native::capture(r, 256)) {
                 Some(s) => Some(s),
@@ -1666,8 +1947,13 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBo
                 }
             };
             drop(p);
-            let Some((px, w, h)) = shot else { continue };
-            let now = detect_bars(&px, w, h);
+            let Some((px, w, h)) = shot else {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            // com controles por cima ou zoom, as bordas lidas não são as do arquivo
+            let blocked = from_screen && (!covers.is_empty() || zoomed);
+            let now = if blocked { None } else { detect_bars(&px, w, h) };
             if std::env::var_os("LAMPIAO_DEBUG").is_some() { eprintln!("[snap] {}x{} barras {:?} corte {:?}", w, h, now, best); }
             // decide o corte uma vez por arquivo: mesma medida por ~3 s e proporção de cinema
             if best.is_none() {
@@ -1675,11 +1961,11 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBo
                     let aspect = w as f32 / (h - b.0 - b.1) as f32;
                     let cinema = [1.85_f32, 2.0, 2.2, 2.35, 2.39, 2.4].iter().any(|a| (aspect - a).abs() < 0.07);
                     match cand {
-                        Some((c, n)) if c.0.abs_diff(b.0) <= 1 && c.1.abs_diff(b.1) <= 1 => cand = Some((c, n + 1)),
-                        _ => cand = Some((b, 1)),
+                        Some((c, n)) if c.0.abs_diff(b.0) <= 1 && c.1.abs_diff(b.1) <= 1 => cand = Some((c, n)),
+                        _ => cand = Some((b, Instant::now())),
                     }
                     if let Some((c, n)) = cand {
-                        if n >= 14 && cinema {
+                        if n.elapsed() > Duration::from_secs(3) && cinema {
                             // fração da altura (meia linha a mais: a borda da miniatura é borrada)
                             best = Some(((c.0 as f32 + 0.5) / h as f32, (c.1 as f32 + 0.5) / h as f32));
                         }
@@ -1692,11 +1978,17 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBo
                 // a tela já mostra só a imagem; a miniatura do VLC pode vir com ou sem as faixas
                 (Some(_), _) if from_screen => (0, 0),
                 (Some(_), _) => now.unwrap_or((0, 0)),
-                (None, Some((c, n))) if n >= 4 => c,
+                (None, Some((c, n))) if !blocked && n.elapsed() > Duration::from_millis(900) => c,
                 _ => (0, 0),
             };
             let hh = h - t - b;
-            let amb = ambient::sample(&px[t * w * 4..(t + hh) * w * 4], w, hh);
+            let mut amb = ambient::sample(&px[t * w * 4..(t + hh) * w * 4], w, hh, skip_subs);
+            if from_screen {
+                ambient::uncover(&mut amb, &covers);
+            }
+            cost = began.elapsed();
+            let gap = last.elapsed().as_secs_f32().max(0.001);
+            last = Instant::now();
             serial += 1;
             {
                 let mut o = out.lock().unwrap();
@@ -1704,6 +1996,7 @@ fn spawn_snapshots(player: Weak<Player>, out: Arc<Mutex<Snap>>, on: Arc<AtomicBo
                     continue;
                 }
                 o.amb = amb;
+                o.measured += (1.0 / gap - o.measured) * 0.1;
                 o.serial = serial;
                 o.bars = best.unwrap_or((0.0, 0.0));
             }
@@ -1759,7 +2052,7 @@ fn spinner(p: &egui::Painter, c: Pos2, t: f32) {
         })
         .collect();
     p.circle_stroke(c, 18.0, Stroke::new(3.0_f32, with_alpha(Color32::WHITE, 0.14)));
-    p.add(Shape::line(pts, Stroke::new(3.0_f32, ACCENT)));
+    p.add(Shape::line(pts, Stroke::new(3.0_f32, accent())));
 }
 
 fn setup_style(ctx: &egui::Context) {
@@ -1769,12 +2062,27 @@ fn setup_style(ctx: &egui::Context) {
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "plex".into());
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "plexmono".into());
     ctx.set_fonts(fonts);
+    style_visuals(ctx);
+}
+
+fn style_visuals(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
+    v.panel_fill = bg();
     v.window_fill = PANEL;
     v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = ACCENT;
+    v.selection.bg_fill = accent();
+    v.selection.stroke = Stroke::new(1.0_f32, on_accent());
+    v.slider_trailing_fill = true;
+    v.widgets.inactive.bg_fill = Color32::from_rgb(66, 68, 75);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(42, 44, 49);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 56, 62);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(84, 86, 92));
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(64, 66, 72);
     ctx.set_visuals(v);
+    ctx.style_mut(|s| {
+        s.spacing.button_padding = vec2(10.0, 4.0);
+        s.visuals.handle_shape = egui::style::HandleShape::Circle;
+    });
 }
 
 const INSTANCE_PORT: u16 = 47_652;

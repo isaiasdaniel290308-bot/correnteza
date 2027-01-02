@@ -4,13 +4,14 @@
 //! (o que dava um salto a cada troca), a cor mostrada caminha até a amostra a cada quadro da
 //! interface, por dois filtros em sequência: sem saltos e sem mudança brusca de velocidade.
 
+use crate::config::LightCfg;
 use crate::vlc::{AMB_H, AMB_W, downscale_rgba};
 
 const N: usize = AMB_W * AMB_H;
 type Grid = Vec<[f32; 3]>;
 
 pub struct Light {
-    /// últimas amostras: um clarão que só aparece em uma delas é ignorado
+    /// últimas amostras: com o filtro ligado, um clarão que só aparece em uma delas é ignorado
     recent: Vec<Grid>,
     target: Grid,
     mid: Grid,
@@ -36,30 +37,42 @@ impl Light {
     }
 
     /// Nova amostra RGBA AMB_W x AMB_H
-    pub fn push(&mut self, rgba: &[u8]) {
+    pub fn push(&mut self, rgba: &[u8], cfg: &LightCfg) {
         if rgba.len() != N * 4 {
             return;
-        }
-        let mut g: Grid = rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
-        blur(&mut g, AMB_W, AMB_H, 3, 3);
-        for c in g.iter_mut() {
-            *c = tone(*c);
         }
         if self.recent.len() == 3 {
             self.recent.remove(0);
         }
-        self.recent.push(g);
-        self.target = match self.recent.as_slice() {
-            [a, b, c] => (0..N).map(|i| std::array::from_fn(|k| median(a[i][k], b[i][k], c[i][k]))).collect(),
+        self.recent.push(rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect());
+        self.empty = false;
+        self.retarget(cfg);
+    }
+
+    /// Refaz o alvo com a última amostra (também quando um ajuste muda com o vídeo pausado)
+    pub fn retarget(&mut self, cfg: &LightCfg) {
+        if cfg.fixed {
+            self.target = vec![cfg.fixed_color.map(|v| v as f32 * cfg.brightness.min(1.0)); N];
+            return;
+        }
+        let mut g: Grid = match self.recent.as_slice() {
+            [] => return,
+            [a, b, c] if cfg.skip_flashes => (0..N).map(|i| std::array::from_fn(|k| median(a[i][k], b[i][k], c[i][k]))).collect(),
             r => r[r.len() - 1].clone(),
         };
-        self.empty = false;
+        if cfg.blur > 0 {
+            blur(&mut g, AMB_W, AMB_H, cfg.blur, 3);
+        }
+        for c in g.iter_mut() {
+            *c = tone(*c, cfg);
+        }
+        self.target = g;
     }
 
     /// Anda `dt` segundos. `tau` é o tempo de resposta de cada filtro. Devolve true enquanto muda.
     pub fn step(&mut self, dt: f32, tau: f32) -> bool {
         // janela parada por um tempo (minimizada) não pode virar um salto
-        let k = 1.0 - (-dt.clamp(0.0, 0.1) / tau.max(0.05)).exp();
+        let k = 1.0 - (-dt.clamp(0.0, 0.1) / tau.max(0.001)).exp();
         let mut left = 0f32;
         for i in 0..N {
             for c in 0..3 {
@@ -80,20 +93,54 @@ fn median(a: f32, b: f32, c: f32) -> f32 {
     a.max(b).min(a.min(b).max(c))
 }
 
-/// Realça um pouco a cor e segura o claro: a luz em volta não compete com a imagem,
-/// e uma explosão ou tela branca não vira um clarão na borda.
-fn tone(c: [f32; 3]) -> [f32; 3] {
+/// Cor da luz a partir da cor da cena
+fn tone(c: [f32; 3], cfg: &LightCfg) -> [f32; 3] {
     const KNEE: f32 = 80.0;
     let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-    let out = if l <= KNEE { l } else { KNEE + (l - KNEE) * 0.45 } * 0.9;
-    let gain = if l > 0.5 { out / l } else { 0.9 };
-    c.map(|v| ((l + (v - l) * 1.3) * gain).clamp(0.0, 255.0))
+    if l < 0.5 {
+        return c;
+    }
+    let mut out = ((l - 96.0) * cfg.contrast + 96.0).max(0.0);
+    if out > KNEE {
+        out = KNEE + (out - KNEE) * (1.0 - 0.9 * cfg.limit);
+    }
+    let gain = out * cfg.brightness / l;
+    c.map(|v| ((l + (v - l) * cfg.saturation) * gain).clamp(0.0, 255.0))
+}
+
+/// Parte da área lida coberta por controles do app: x0, y0, x1, y1 em fração (0 a 1)
+pub type Cover = [f32; 4];
+
+/// Células cobertas pelos controles copiam a célula livre mais próxima,
+/// senão abrir um menu mudaria a luz.
+pub fn uncover(amb: &mut [u8], covers: &[Cover]) {
+    if covers.is_empty() {
+        return;
+    }
+    let hidden = |x: usize, y: usize| {
+        let (x0, x1) = (x as f32 / AMB_W as f32, (x + 1) as f32 / AMB_W as f32);
+        let (y0, y1) = (y as f32 / AMB_H as f32, (y + 1) as f32 / AMB_H as f32);
+        covers.iter().any(|c| c[0] < x1 && c[2] > x0 && c[1] < y1 && c[3] > y0)
+    };
+    let free: Vec<(usize, usize)> = (0..N).map(|i| (i % AMB_W, i / AMB_W)).filter(|&(x, y)| !hidden(x, y)).collect();
+    if free.is_empty() {
+        return;
+    }
+    let src = amb.to_vec();
+    for i in 0..N {
+        let (x, y) = (i % AMB_W, i / AMB_W);
+        if hidden(x, y) {
+            let &(fx, fy) = free.iter().min_by_key(|f| f.0.abs_diff(x).pow(2) + f.1.abs_diff(y).pow(2)).unwrap();
+            let o = (fy * AMB_W + fx) * 4;
+            amb[i * 4..i * 4 + 4].copy_from_slice(&src[o..o + 4]);
+        }
+    }
 }
 
 /// Reduz a miniatura para AMB_W x AMB_H sem deixar a legenda entrar na luz.
-pub fn sample(px: &[u8], w: usize, h: usize) -> Vec<u8> {
+pub fn sample(px: &[u8], w: usize, h: usize, skip_subs: bool) -> Vec<u8> {
     let mut out = downscale_rgba(px, w, h, w * 4);
-    if w < AMB_W * 2 || h < AMB_H * 2 {
+    if !skip_subs || w < AMB_W * 2 || h < AMB_H * 2 {
         return out;
     }
     // onde a legenda costuma ficar: usa só os tons médios para baixo de uma área maior que as letras.
@@ -165,17 +212,20 @@ mod tests {
         vec![v; N * 4]
     }
 
-    /// Roda 30 quadros por segundo com uma amostra a cada 0,22 s; devolve a luz em cada quadro
-    fn run(secs: f32, scene: impl Fn(f32) -> u8) -> Vec<f32> {
+    /// Roda 30 quadros por segundo com `rate` amostras por segundo; devolve a luz em cada quadro
+    fn run(preset: usize, rate: f32, secs: f32, scene: impl Fn(f32) -> u8) -> Vec<f32> {
         let mut l = Light::default();
+        let mut cfg = LightCfg::default();
+        cfg.apply_preset(preset);
+        let every = 1.0 / rate;
         let (mut next, mut out) = (0.0, Vec::new());
         for f in 0..(secs * 30.0) as usize {
             let t = f as f32 / 30.0;
             if t >= next {
-                l.push(&flat(scene(t)));
-                next += 0.22;
+                l.push(&flat(scene(t)), &cfg);
+                next += every;
             }
-            l.step(1.0 / 30.0, 0.9);
+            l.step(1.0 / 30.0, cfg.tau);
             out.push(l.shown[N / 2][0]);
         }
         out
@@ -187,13 +237,13 @@ mod tests {
 
     #[test]
     fn cena_parada_fica_parada() {
-        let v = run(20.0, |_| 120);
+        let v = run(2, 5.0, 20.0, |_| 120);
         assert!(jump(&v[360..]) < 0.01);
     }
 
     #[test]
     fn corte_de_cena_nao_salta() {
-        let v = run(20.0, |t| if t < 10.0 { 20 } else { 200 });
+        let v = run(2, 5.0, 20.0, |t| if t < 10.0 { 20 } else { 200 });
         assert!(jump(&v[240..]) < 2.5, "{}", jump(&v[240..]));
         assert!(v[300..].windows(2).all(|w| w[1] >= w[0] - 0.001), "não pode passar do ponto e voltar");
         assert!(v[599] > 110.0);
@@ -201,7 +251,7 @@ mod tests {
 
     #[test]
     fn clarao_rapido_nao_aparece() {
-        let v = run(20.0, |t| if (10.0..10.2).contains(&t) { 255 } else { 30 });
+        let v = run(2, 5.0, 20.0, |t| if (10.0..10.2).contains(&t) { 255 } else { 30 });
         let (a, b) = v[270..].iter().fold((255f32, 0f32), |(a, b), &x| (a.min(x), b.max(x)));
         assert!(b - a < 1.0, "{}", b - a);
     }
@@ -217,6 +267,27 @@ mod tests {
                 sub[(y * w + x) * 4..(y * w + x) * 4 + 3].fill(255);
             }
         }
-        assert_eq!(sample(&base, w, h), sample(&sub, w, h));
+        assert_eq!(sample(&base, w, h, true), sample(&sub, w, h, true));
+    }
+
+    #[test]
+    fn instantaneo_acompanha_o_corte_e_nao_pulsa() {
+        let v = run(0, 30.0, 4.0, |t| if t < 2.0 { 20 } else { 200 });
+        assert!(jump(&v[30..59]) < 0.01, "parada");
+        // 0,2 s depois do corte já chegou
+        assert!(v[66] > v[119] * 0.95, "{} de {}", v[66], v[119]);
+        assert!(v[60..].windows(2).all(|w| w[1] >= w[0] - 0.01));
+    }
+
+    #[test]
+    fn menu_aberto_nao_muda_a_luz() {
+        let mut a = flat(90);
+        for y in 0..AMB_H {
+            for x in 24..AMB_W {
+                a[(y * AMB_W + x) * 4..(y * AMB_W + x) * 4 + 3].fill(12);
+            }
+        }
+        uncover(&mut a, &[[0.75, 0.0, 1.0, 1.0]]);
+        assert!(a.iter().all(|&v| v == 90));
     }
 }

@@ -23,6 +23,7 @@ pub enum Icon {
     Open,
     Close,
     List,
+    Settings,
 }
 
 /// Desenha o ícone dentro de `r` (pensado para 24x24, escala junto)
@@ -51,6 +52,13 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
     let speaker = || fill(&[(4.0, 9.5), (8.0, 9.5), (12.5, 5.5), (12.5, 18.5), (8.0, 14.5), (4.0, 14.5)]);
 
     match icon {
+        Icon::Settings => {
+            // dois controles deslizantes
+            for (y, x) in [(8.0, 15.0), (16.0, 9.0)] {
+                line((4.0, y), (20.0, y));
+                p.circle_filled(at(x, y), 3.2 * s, color);
+            }
+        }
         Icon::Play => fill(&[(7.5, 5.0), (19.0, 12.0), (7.5, 19.0)]),
         Icon::Pause => {
             p.rect_filled(Rect::from_min_max(at(7.0, 5.5), at(10.5, 18.5)), 1.0 * s, color);
